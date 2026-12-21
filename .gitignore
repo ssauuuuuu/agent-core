@@ -1,0 +1,29 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Packaging / build outputs
+build/
+dist/
+*.egg-info/
+
+# Local secrets & runtime data
+.env
+.env.local
+memory*.json
+data/
+.screenshots/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
