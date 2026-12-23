@@ -1,12 +1,182 @@
 # agent-core
 
-> **Lightweight, zero-heavy-framework Python AI Agent runtime core** — featuring durable run lifecycles, streaming ReAct, controlled tool execution (RBAC / egress redaction / retry & budget / idempotent receipts), workflow orchestration, evaluation & auditability, and unified Python SDK / FastAPI SSE / CLI / Web entrypoints.
+> Lightweight, zero-heavy-framework Python AI Agent runtime core with durable runs, controlled tool execution, human approval, workflows, evaluation, and auditability.
 
-[中文](./README.md) | [English](./README_EN.md) | [License: Apache-2.0](./LICENSE) | [Contributing](./CONTRIBUTING.md) | [Security](./SECURITY.md)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](./pyproject.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+[![Version](https://img.shields.io/badge/version-0.2.0-informational)](./pyproject.toml)
+[![CI](https://github.com/ssauuuuuu/agent-core/actions/workflows/ci.yml/badge.svg)](https://github.com/ssauuuuuu/agent-core/actions/workflows/ci.yml)
+
+[中文](./README.md) | [English](./README_EN.md) | [License](./LICENSE) | [Contributing](./CONTRIBUTING.md) | [Security](./SECURITY.md)
+
+<!-- TODO: 录制 30 秒 Web 工作台流式 + 审批拦截 GIF 后放到 docs/assets/demo.gif 并取消注释
+![agent-core Web Workbench Demo](./docs/assets/demo.gif)
+-->
 
 ---
 
-**agent-core** 是一个轻量、无重型框架依赖的 **Python 通用 AI Agent 运行时内核**。它把生产级 Agent 最容易出问题的底层机制——**流式分片聚合、工具调用链裁剪、权限与数据外发策略、副作用防重回执、持久化挂起恢复、确定性工作流编排、结果真值判定与脱敏审计回放**——封装成边界清晰的 `Protocol` 插件化内核，方便你直接在此基础上接入 **MCP 工具、混合 RAG、多模态解析、分布式存储与具体行业业务**。
+## Why `agent-core`?
+
+大多数 AI Agent Demo 在进入真实业务前，都会卡在同一批底层工程问题上：
+
+- **流式中断与副作用双写**：工具超时、网络抖动或服务重启后，很容易丢失中间状态，或在重试、审批恢复时重复执行写入。`agent-core` 为每次任务分配持久化 `run_id` 生命周期与受控挂起/恢复机制，并用写前预占 `ActionReceipt` + 对账器（`reconciler`）防止盲目重试和双写。
+- **工具越权、数据外发与“虚假成功”**：生产环境不能把工具和敏感数据无保护地交给模型。内核提供可见/执行双门禁 `ToolPolicy`、四路统一 `DataEgressPolicy` 脱敏与拦截、高危写操作强制 `APPROVAL` 挂起，以及基于真实工具结果与回执的 `TaskSuccessCriteria` 校验，拦截模型口头宣称“已完成”却实际失败的场景。
+- **不想被重型黑盒框架绑死**：很多工程团队需要的是一个读得懂、改得动、全链路可离线测试的轻量运行时底座，而不是层层嵌套的魔法封装。`agent-core` 通过边界清晰的 `Protocol` 接口解耦模型、记忆、存储、策略与评测器，方便按需接入 MCP、混合 RAG、多模态与行业业务。
+
+> **极简核心依赖（零 LangChain / LlamaIndex 依赖）**：依据 [`pyproject.toml`](./pyproject.toml)，核心运行时仅依赖 `openai>=1.40`、`pydantic>=2.7`、`fastapi>=0.110`、`uvicorn>=0.29`、`python-dotenv>=1.0` 共 **5 个**基础包（精确 Token 计数 `tiktoken` 为按需可选依赖 `[tokens]`）。
+
+| 项目 | 核心定位与架构取舍 | 更适合的场景 |
+| :--- | :--- | :--- |
+| **`agent-core`** | 零重型框架依赖的 Python 单机运行时内核，聚焦持久化 `run_id` 挂起恢复、RBAC/外发脱敏、`ActionReceipt` 防重回执、离线评测与审计回放 | 需要完全掌控执行语义与失败边界、强调高危写入可控与可审计、希望在轻内核上自建业务或渐进接入 MCP/RAG 的团队 |
+| **LangGraph** | 基于显式状态图（Graph）的通用 Agent 编排生态，提供完善的 Checkpointer、可视化 Studio 与 LangChain 生态集成 | 需要复杂多节点循环图编排、深度复用 LangChain 集成生态或托管编排平台的项目 |
+| **smolagents** | Hugging Face 推出的极简 Agent 库，主打代码生成式执行（CodeAgent）与低门槛上手 | 快速原型验证、科研实验，或偏好代码驱动工具与 Hugging Face 模型生态的场景 |
+
+---
+
+## 3 分钟快速开始
+
+### 1. 克隆并安装依赖（Python 3.11+）
+
+```bash
+git clone https://github.com/ssauuuuuu/agent-core.git && cd agent-core
+python -m venv .venv
+
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+
+# macOS / Linux
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+可选依赖：`pip install -e ".[tokens]"` 安装 `tiktoken` 以启用精确 Token 计数（未安装时自动降级为中英文字符启发式估算）。
+
+### 2. 环境自检与离线验证（无需 API Key）
+
+```bash
+python check_env.py
+python -m pytest -q
+python -m eval.run_eval
+```
+
+当前离线验证包含 **130 项自动化测试** 与 **12 条黄金回放评测用例**（覆盖工具轨迹召回率、非法幻觉工具率、事实忠实度与故障自愈率四项门禁），其中综合验收测试覆盖以下 6 类真实业务形态及跨入口协同：
+
+1. **纯问答 + 自动质检**：每次提问独立生成 `run_id`，返回结构化 `TaskResult` 并落盘逐回复评测分。
+2. **只读工具 + 故障自愈 + Trace 追踪**：参数缺失自动反馈给模型修正、出参按 Pydantic 强校验、遇 `503`/超时仅对只读工具有限重试，并记录完整 `Trace → Span`。
+3. **缺参挂起 + 跨重启续跑**：运行中途挂起等待用户补充必填字段（`USER_INPUT`），进程重启后按原 `run_id` 恢复并复用已完成步骤，不重复执行工具。
+4. **高危写入人工审批 + 权限复核 + 防重回执**：触发 `APPROVAL` 挂起，恢复时重新校验调用方权限（撤销即拒）、批准/拒绝均落审计包，同一写动作重复投递命中 `ActionReceipt` 仅产生一次可见写入。
+5. **外部异步回调 + 超时截止 + 随时取消**：挂起等待外部系统按 `signal_key` 回调（错 key 返回 `409`），支持 `deadline_at` 截止熔断以及等待态/执行态随时取消。
+6. **多 Agent 共享内核 + 全组件热替换**：多个 `AgentSpec` 共用同一引擎与 Hook 扩展点，模型、工具、存储与评测器均可按 `Protocol` 独立替换；另覆盖 **HTTP 提交挂起 → CLI `/approve` 恢复 → HTTP 读取终态与评分** 的跨入口协同。
+
+### 3. 连接真实模型并启动 CLI / Web
+
+从 [`.env.example`](./.env.example) 复制创建 `.env`，填入任意 OpenAI 兼容服务的 API Key、Base URL 与模型名：
+
+```bash
+# 交互式 CLI（支持 /runs /run /approve /input /signal /cancel /trace）
+python main.py
+
+# Web 工作台与 FastAPI HTTP/SSE 服务（访问 http://127.0.0.1:8000）
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+查看最近一次调用的终端耗时瀑布图：
+
+```bash
+python -m agent.observability.view
+```
+
+```text
+Trace 8c3ff8c9b45a49768079b7260f693ffa  session=demo_session  status=ok
+输入: 帮我计算 (128 + 256) * 3，并告诉我现在几点。
+总耗时: 331 ms   Token: {'prompt_tokens': 710, 'completion_tokens': 47, 'total_tokens': 757}
+----------------------------------------------------------------------------------------------------
+step:step-1                       |  ██████████████████                    |    149.1 ms
+  memory:build_context            |  █                                     |      0.2 ms
+  llm:chat.completions            |  █████████████████                     |    147.3 ms  ttft=85.1ms
+  tool:calculator                 |                    █                   |      1.0 ms
+  tool:get_current_time           |                    █                   |      0.8 ms
+step:step-2                       |                     ██████████████████ |    153.8 ms
+  memory:build_context            |                     █                  |      0.3 ms
+  llm:chat.completions            |                     █████████████████  |    143.4 ms  ttft=82.1ms
+```
+
+---
+
+## Python SDK 核心示例
+
+### 示例 1：最小对话调用
+
+```python
+import asyncio
+from agent import AgentClient, TaskRequest
+from agent.config import load_config
+
+
+async def main() -> None:
+    cfg = load_config()
+    client = AgentClient.from_config(cfg)
+
+    request = TaskRequest(
+        session_id="demo_session",
+        text="帮我计算 (128 + 256) * 3，并告诉我现在几点。",
+    )
+    result = await client.run(request)
+    print(result.outcome.value, result.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### 示例 2：高危写工具审批挂起 + 恢复执行 + `ActionReceipt` 防重回执
+
+下面展示如何用 `@registry.tool` 注册高危写工具：首次提交自动挂起为 `WAITING (APPROVAL)`，人工批准后沿同一 `run_id` 恢复执行，并将副作用写入结果落盘为确定性 `action_key` 回执（中断重放直接命中缓存，避免双写）：
+
+```python
+import asyncio
+from agent import AgentClient, RunPhase, TaskRequest
+from agent.config import load_config
+from agent.run_wait import WaitKind
+from agent.tools import (
+    ActionReceiptStatus,
+    JsonFileActionReceiptStore,
+    RiskLevel,
+    ToolContext,
+    ToolRegistry,
+)
+
+registry = ToolRegistry()
+
+
+@registry.tool(risk_level=RiskLevel.HIGH_RISK, supports_idempotency=True)
+async def issue_refund(order_id: str, amount: float, ctx: ToolContext) -> str:
+    """发起订单退款（高危写操作，需人工审批并由 ActionReceipt 防重）。"""
+    return f"refunded order={order_id}, amount={amount}, key={ctx.action_key}"
+
+
+async def main() -> None:
+    cfg = load_config()
+    receipt_store = JsonFileActionReceiptStore(cfg.receipts_dir)
+    client = AgentClient.from_config(cfg, registry=registry, receipt_store=receipt_store)
+
+    handle = await client.submit(TaskRequest(session_id="ops_1", text="为订单 ORD-1001 退款 99.5 元"))
+    status = await handle.status()
+    assert status.phase is RunPhase.WAITING and status.wait is not None
+    assert status.wait.kind is WaitKind.APPROVAL          # 高危写操作自动挂起并落盘
+
+    resumed = await handle.resume(approve=True)          # 人工批准，沿同一 run_id 恢复
+    result = await resumed.result(raise_if_not_terminal=True)
+    receipts = await receipt_store.list_by_run(handle.run_id)
+    assert receipts[0].status is ActionReceiptStatus.SUCCEEDED
+    print(result.outcome.value, receipts[0].action_key, result.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+> 完整可运行脚本见 [`examples/approval_receipt_demo.py`](./examples/approval_receipt_demo.py)（默认离线模式，无需 API Key 即可直接执行 `python examples/approval_receipt_demo.py` 验证审批挂起、恢复执行与重复投递防重校验；传入 `--live` 可连接真实模型）。
 
 ---
 
@@ -51,79 +221,6 @@ flowchart TD
 
 ---
 
-## 3 分钟快速开始
-
-### 1. 安装依赖（Python 3.11+）
-
-```bash
-python -m venv .venv
-
-# Windows PowerShell
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-
-# macOS / Linux
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
-
-可选依赖：`pip install -e ".[tokens]"` 安装 `tiktoken` 以启用精确 Token 计数（未安装时自动降级为中英文字符启发式估算）。
-
-### 2. 环境自检与离线验证（无需 API Key）
-
-```bash
-python check_env.py
-python -m pytest -q
-python -m eval.run_eval
-```
-
-当前离线验证覆盖 **130 项自动化测试**（含六类通用验收形态与跨入口协同）与 **12 条黄金回放用例**。
-
-### 3. 连接真实模型并启动 CLI / Web
-
-从 [`.env.example`](./.env.example) 复制创建 `.env`，填入任意 OpenAI 兼容服务的密钥与模型名：
-
-```bash
-# 交互式 CLI（支持 /runs /run /approve /input /signal /cancel /trace）
-python main.py
-
-# Web 工作台与 FastAPI HTTP/SSE 服务（访问 http://127.0.0.1:8000）
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-查看最近一次调用的终端耗时瀑布图：
-
-```bash
-python -m agent.observability.view
-```
-
----
-
-## Python SDK 最小示例
-
-```python
-import asyncio
-from agent import AgentClient, TaskRequest
-from agent.config import load_config
-
-
-async def main() -> None:
-    cfg = load_config()
-    client = AgentClient.from_config(cfg)
-
-    request = TaskRequest(
-        session_id="demo_session",
-        text="帮我计算 (128 + 256) * 3，并告诉我现在几点。",
-    )
-    result = await client.run(request)
-    print(result.outcome.value, result.text)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
----
-
 ## HTTP / SSE 接口一览
 
 服务启动后同时暴露统一 **`/v2/runs/*`** 接口与兼容 **`/v1/*`** 接口：
@@ -140,7 +237,7 @@ if __name__ == "__main__":
 | `POST /v2/runs/{run_id}/input` | 补输入唤醒 |
 | `POST /v2/runs/{run_id}/signal` | 外部异步信号唤醒 |
 | `POST /v2/runs/{run_id}/cancel` | 取消等待中或执行中的运行 |
-| `POST /v1/chat/stream` · `POST /v1/chat` · `POST /v1/chat/approve` · `GET/DELETE /v1/sessions/{session_id}` · `GET /v1/sessions` | V1.0 兼容路由 |
+| `POST /v1/chat/stream` · `POST /v1/chat` · `POST /v1/chat/approve` · `GET/DELETE /v1/sessions/{session_id}` · `GET /v1/sessions` | V1 兼容路由 |
 
 ---
 
@@ -152,6 +249,8 @@ if __name__ == "__main__":
 | SDK / 契约版本 | `SDK_VERSION=2.0.0` / `SDK_CONTRACT_VERSION=1` | 通过 `/healthz` 与 SSE 响应头暴露 |
 | 事件流协议 | `EVENT_PROTOCOL_VERSION=1` | 事件字段只增不删 |
 | 会话与持久记录 | `SESSION_STATE_VERSION=2` / `RUN_RECORD_VERSION=1` / `EVALUATION_RECORD_VERSION=1` / `AUDIT_BUNDLE_VERSION=1` | 兼容既有合法旧版，未知更高版本显式拒读 |
+
+> **为什么包版本是 `0.2.0` 而 `SDK_VERSION` 是 `2.0.0`？** `0.2.0` 反映的是 Python 包本身的演进阶段（1.0 之前的单机内核版本）；`SDK_VERSION=2.0.0` 与 `/v2/runs/*` 标识的是**交互契约代际**——从早期以会话为主的 `/v1/chat*` 升级为以独立 `run_id` 生命周期为核心的 `TaskRequest → RunHandle → TaskResult` 契约，同时保持 `/v1/*` 向后兼容。
 
 ---
 
@@ -166,6 +265,32 @@ if __name__ == "__main__":
 
 ---
 
-## 开源协议
+## 项目结构
 
-本项目基于 [Apache License 2.0](./LICENSE) 开源。
+```text
+agent-core/
+├── agent/
+│   ├── client.py              # 统一 Python SDK（AgentClient / RunHandle / RunStatusView）
+│   ├── factory.py             # 组装工厂（build_agent / build_agent_from_spec）
+│   ├── engine/                # 异步流式 ReAct 引擎、事件协议与防死循环护栏
+│   ├── llm/                   # OpenAI 兼容流式 Provider、重试降级与能力注册表
+│   ├── memory/                # L1 轮次窗口、L2 异步摘要、L3 BM25 与 KnowledgeStore
+│   ├── tools/                 # @registry.tool、RBAC 策略、执行网关与 ActionReceipt 防重
+│   ├── observability/         # contextvars Trace/Span 树、结构化日志与终端瀑布图
+│   └── run_*.py · workflow.py · hooks.py · audit.py · evaluators.py
+├── app/                       # FastAPI HTTP/SSE 网关（/v2/runs/* + /v1/*）与 Web 工作台
+├── eval/                      # 离线回放 + --live 自动化回归评测流水线
+├── examples/                  # 可运行 SDK 示例（含审批挂起与防重回执演示）
+├── tests/                     # 130 项离线自动化测试与综合验收套件
+├── main.py                    # 异步流式交互式 CLI 入口
+└── check_env.py               # Python 环境、依赖与契约版本自检脚本
+```
+
+---
+
+## 参与贡献与开源协议
+
+- **贡献代码**：欢迎提交 PR，请参阅 [CONTRIBUTING.md](./CONTRIBUTING.md)（提交前请运行 `check_env.py`、`pytest` 与 `eval.run_eval`）。
+- **问题反馈**：缺陷报告与功能建议请提交至 [GitHub Issues](https://github.com/ssauuuuuu/agent-core/issues)。
+- **安全披露**：如发现安全漏洞，请按 [SECURITY.md](./SECURITY.md) 指引私下反馈。
+- **开源协议**：本项目基于 [Apache License 2.0](./LICENSE) 开源。
