@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-core"
-version = "0.2.0"
-description = "Lightweight Python AI Agent runtime core with durable runs, streaming ReAct, controlled tool execution, workflow orchestration, evaluation, and auditability."
+version = "0.2.5"
+description = "Lightweight Python AI Agent runtime core with durable runs, streaming ReAct, MCP & sandboxing, Hybrid RAG, planning & skills, A2A collaboration, triggers, evaluation, and production governance."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
-keywords = ["ai-agent", "llm", "react", "workflow", "fastapi", "sse", "hitl", "evaluation", "observability"]
+keywords = ["ai-agent", "llm", "react", "workflow", "mcp", "rag", "a2a", "fastapi", "sse", "hitl", "evaluation", "observability", "opentelemetry"]
 dependencies = [
     "openai>=1.40",
     "python-dotenv>=1.0",
@@ -25,6 +25,16 @@ dev = [
     "httpx>=0.27",
 ]
 tokens = ["tiktoken>=0.7"]
+mcp = ["mcp>=1.0"]
+rag = ["numpy>=1.26", "pgvector>=0.3"]
+multimodal = ["pypdf>=4.0", "pillow>=10.0"]
+scheduler = ["croniter>=2.0"]
+postgres = ["psycopg[binary,pool]>=3.1", "redis>=5.0"]
+otel = [
+    "opentelemetry-api>=1.24",
+    "opentelemetry-sdk>=1.24",
+    "prometheus-client>=0.20",
+]
 
 [tool.setuptools.packages.find]
 include = ["agent*", "app*", "eval*"]

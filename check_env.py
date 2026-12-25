@@ -1,4 +1,4 @@
-"""V2.0 环境与安装自检脚本：校验 Python 版本、核心依赖、模块导入与契约版本。"""
+"""V2.5 环境与安装自检脚本：校验 Python 版本、核心依赖、V2.0/V2.5 模块零可选依赖导入与契约版本。"""
 from __future__ import annotations
 
 import importlib
@@ -18,12 +18,32 @@ OPTIONAL_PACKAGES = (
     "pytest",
     "pytest-asyncio",
     "tiktoken",
+    "mcp",
+    "numpy",
+    "croniter",
+    "psycopg",
+    "redis",
+    "opentelemetry-api",
+)
+
+V2_5_MODULES = (
+    "agent.tools.mcp",
+    "agent.tools.sandbox",
+    "agent.artifacts",
+    "agent.planning",
+    "agent.skills",
+    "agent.collab",
+    "agent.triggers",
+    "agent.storage",
+    "agent.runtime",
+    "agent.governance",
+    "agent.observability.otel",
 )
 
 
 def check_environment() -> int:
     print("=" * 60)
-    print("agent-core 环境与兼容自检")
+    print("agent-core V2.5 环境与兼容自检")
     print("=" * 60)
     py_ok = sys.version_info >= (3, 11)
     print(f"Python 版本   : {sys.version.split()[0]} ({'OK' if py_ok else '需要 >= 3.11'})")
@@ -51,7 +71,7 @@ def check_environment() -> int:
 
     import_errors: list[str] = []
     print("\n[入口模块与版本契约]")
-    for mod_name in ("agent", "agent.client", "app.main", "main"):
+    for mod_name in ("agent", "agent.client", "app.main", "main", *V2_5_MODULES):
         try:
             importlib.import_module(mod_name)
             print(f"  ✓ import {mod_name}")

@@ -16,6 +16,7 @@ TOOL_CALL_START = "tool_call_start"
 TOOL_CALL_RESULT = "tool_call_result"
 APPROVAL_REQUIRED = "approval_required"
 APPROVAL_RESOLVED = "approval_resolved"
+PLAN_UPDATED = "plan_updated"
 DONE = "done"
 ERROR = "error"
 

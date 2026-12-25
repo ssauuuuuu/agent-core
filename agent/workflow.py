@@ -49,6 +49,7 @@ from agent.observability.tracer import (
 from agent.result import TaskError, TaskOutcome, TaskResult
 from agent.run_control import (
     CancellationToken,
+    RunAlreadyActiveError,
     RunCancelledError,
     RunController,
     RunDeadlineExceededError,
@@ -63,6 +64,7 @@ from agent.run_wait import (
     WaitMismatchError,
     WaitRecord,
     get_pending_wait,
+    validate_resume_input,
 )
 from agent.tools.base import ToolContext
 from agent.tools.contracts import ToolResultStatus
@@ -2001,9 +2003,10 @@ class WorkflowRunner:
 
             if res.status is StepStatus.WAITING:
                 assert res.wait_payload is not None
-                tool_call_ids = list(res.wait_payload.get("tool_call_ids") or [])
-                if not tool_call_ids:
-                    tool_call_ids = [f"approval_{step.name}"]
+                raw_wait_kind = str(
+                    res.wait_payload.get("wait_kind") or WaitKind.APPROVAL.value
+                ).upper()
+                is_external_signal = raw_wait_kind == WaitKind.EXTERNAL_SIGNAL.value
                 pending_tools = [dict(t) for t in res.wait_payload.get("pending_tools") or []]
                 checkpoint = {
                     "workflow_id": workflow.workflow_id,
@@ -2023,24 +2026,52 @@ class WorkflowRunner:
                     checkpoint,
                     token=token,
                 )
-                wait_rec = WaitRecord(
-                    kind=WaitKind.APPROVAL,
-                    prompt=f"步骤 '{step.name}' 等待高危操作人工审批",
-                    payload={
-                        "tool_call_ids": tool_call_ids,
-                        "pending_tools": _to_json_safe(pending_tools),
-                        "waiting_top_step": step.name,
-                        "child_run_id": res.wait_payload.get("child_run_id"),
-                        "child_wait_id": res.wait_payload.get("child_wait_id"),
-                    },
-                )
+                if is_external_signal:
+                    signal_key = str(
+                        res.wait_payload.get("signal_key") or f"signal:{step.name}"
+                    )
+                    wait_rec = WaitRecord.for_external_signal(
+                        signal_key,
+                        prompt=str(
+                            res.wait_payload.get("prompt")
+                            or f"步骤 '{step.name}' 等待外部异步信号"
+                        ),
+                        metadata={
+                            "waiting_top_step": step.name,
+                            "remote_agent_id": res.wait_payload.get("remote_agent_id"),
+                            "remote_endpoint": res.wait_payload.get("remote_endpoint"),
+                            "remote_task_id": res.wait_payload.get("remote_task_id"),
+                            "child_run_id": res.wait_payload.get("child_run_id"),
+                        },
+                    )
+                    wait_reason = f"step_waiting_signal:{step.name}"
+                    trace_status = "waiting_external_signal"
+                    hook_outcome = "waiting_external_signal"
+                else:
+                    tool_call_ids = list(res.wait_payload.get("tool_call_ids") or [])
+                    if not tool_call_ids:
+                        tool_call_ids = [f"approval_{step.name}"]
+                    wait_rec = WaitRecord(
+                        kind=WaitKind.APPROVAL,
+                        prompt=f"步骤 '{step.name}' 等待高危操作人工审批",
+                        payload={
+                            "tool_call_ids": tool_call_ids,
+                            "pending_tools": _to_json_safe(pending_tools),
+                            "waiting_top_step": step.name,
+                            "child_run_id": res.wait_payload.get("child_run_id"),
+                            "child_wait_id": res.wait_payload.get("child_wait_id"),
+                        },
+                    )
+                    wait_reason = f"step_waiting_approval:{step.name}"
+                    trace_status = "waiting_approval"
+                    hook_outcome = "waiting_approval"
                 await self.run_wait.suspend(
                     run_id,
                     wait_rec,
-                    reason=f"step_waiting_approval:{step.name}",
+                    reason=wait_reason,
                     trace=trace,
                 )
-                trace.attributes["status"] = "waiting_approval"
+                trace.attributes["status"] = trace_status
                 trace.attributes["child_run_ids"] = list(child_run_ids)
                 if sources:
                     trace.attributes["context_sources"] = copy.deepcopy(sources)
@@ -2051,7 +2082,7 @@ class WorkflowRunner:
                     session_id=session_id,
                     user_id=user_id,
                     payload={
-                        "outcome": "waiting_approval",
+                        "outcome": hook_outcome,
                         "wait_id": wait_rec.wait_id,
                         "pending_tools": pending_tools,
                         "waiting_step": step.name,
@@ -2371,6 +2402,8 @@ class WorkflowRunner:
                 duration_ms=(time.time() - trace.start) * 1000,
                 task_result=get_run_result(rec),
             )
+        except (WaitMismatchError, RunAlreadyActiveError):
+            raise
         except Exception as exc:
             error_code = "workflow_internal_error"
             error_msg = f"{type(exc).__name__}: {exc}"
@@ -2542,6 +2575,82 @@ class WorkflowRunner:
                 "step_path": waiting_payload.get("step_path"),
                 "child_run_id": waiting_payload.get("child_run_id"),
                 "decisions": effective_decisions,
+            },
+        )
+
+    async def resume_signal(
+        self,
+        workflow: Workflow,
+        run_id: str,
+        *,
+        signal_key: str,
+        data: dict[str, Any],
+        wait_id: str | None = None,
+        tool_ctx: ToolContext | None = None,
+    ) -> WorkflowResult:
+        """从持久化的 checkpoint 与 EXTERNAL_SIGNAL 等待单恢复异步挂起的 Workflow 运行。"""
+        rec = await self.run_store.get(run_id)
+        if rec.phase is not RunPhase.WAITING:
+            raise WaitMismatchError(
+                f"运行 {run_id} 当前阶段为 {rec.phase.value}，无法通过外部信号恢复"
+            )
+        wait_rec = get_pending_wait(rec)
+        if wait_rec is None or wait_rec.kind is not WaitKind.EXTERNAL_SIGNAL:
+            raise WaitMismatchError(f"运行 {run_id} 缺少有效的 EXTERNAL_SIGNAL 等待记录")
+        checkpoint = rec.checkpoint
+        if not isinstance(checkpoint, dict):
+            raise WorkflowError(f"运行 {run_id} 缺少 Workflow 检查点数据")
+        if checkpoint.get("workflow_id") != workflow.workflow_id:
+            raise WorkflowError(
+                f"检查点属于 workflow '{checkpoint.get('workflow_id')}'，"
+                f"与当前 '{workflow.workflow_id}' 不匹配"
+            )
+        target_wait_id = wait_id if wait_id is not None else wait_rec.wait_id
+        resume_input = ResumeInput(
+            wait_id=target_wait_id,
+            kind=WaitKind.EXTERNAL_SIGNAL,
+            payload={
+                "signal_key": signal_key,
+                "data": _to_json_safe(data),
+            },
+        )
+        validate_resume_input(
+            wait_rec,
+            resume_input,
+        )
+        waiting_payload = dict(checkpoint.get("waiting_payload") or {})
+        user_id = str(checkpoint.get("user_id") or "default")
+        trace = self.tracer.start_trace(
+            f"workflow.{workflow.workflow_id}.resume_signal",
+            session_id=rec.session_id,
+            user_id=user_id,
+            input={"signal_key": signal_key},
+        )
+        return await self._run_guarded(
+            workflow,
+            run_id=run_id,
+            session_id=rec.session_id,
+            user_id=user_id,
+            inputs=dict(checkpoint.get("inputs") or {}),
+            outputs=dict(checkpoint.get("outputs") or {}),
+            completed_steps=list(checkpoint.get("completed_steps") or []),
+            step_records=[
+                StepExecutionRecord.from_record(item)
+                for item in checkpoint.get("step_records") or []
+            ],
+            child_run_ids=list(checkpoint.get("child_run_ids") or []),
+            sources=list(checkpoint.get("sources") or []),
+            tool_ctx=tool_ctx,
+            trace=trace,
+            is_resume=True,
+            resume_input=resume_input,
+            waiting_top_step=checkpoint.get("waiting_top_step"),
+            resume_state={
+                "step_name": waiting_payload.get("step_name"),
+                "step_path": waiting_payload.get("step_path"),
+                "child_run_id": waiting_payload.get("child_run_id"),
+                "signal_key": signal_key,
+                "signal_data": copy.deepcopy(data),
             },
         )
 

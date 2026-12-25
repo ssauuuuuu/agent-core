@@ -624,10 +624,18 @@ def select_knowledge(
     active_policy = policy or KnowledgePolicy()
     current_time = time.time() if now is None else float(now)
 
-    candidates = store.search(
-        query,
-        top_k=None,
-    )
+    if getattr(store, "supports_scope_prefilter", False):
+        candidates = store.search(  # type: ignore[call-arg]
+            query,
+            top_k=None,
+            requester=active_scope,
+            include_scope_denied=True,
+        )
+    else:
+        candidates = store.search(
+            query,
+            top_k=None,
+        )
     selected: list[SelectedKnowledgeEntry] = []
     excluded: list[ContextSourceRef] = []
     tokens_used = 0

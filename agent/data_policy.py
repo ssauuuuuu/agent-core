@@ -15,6 +15,7 @@ class DataPurpose(str, Enum):
     FALLBACK = "fallback"
     SUMMARY = "summary"
     TOOL_CALL = "tool_call"
+    EMBEDDING = "embedding"
     EVALUATION = "evaluation"
     AUDIT_EXPORT = "audit_export"
 

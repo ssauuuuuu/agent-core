@@ -1,6 +1,7 @@
 """声明式工具基础模型：风险分级、执行上下文、输出契约、权限声明与 OpenAI Schema 转换。"""
 from __future__ import annotations
 
+import copy
 import inspect
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -69,16 +70,23 @@ class ToolSpec:
     required_permissions: frozenset[str] = field(default_factory=frozenset)
     supports_idempotency: bool = False           # 外部服务是否支持按 action_key 幂等重放
     reconciler: "ActionReconciler | None" = None # 状态未知/中断恢复时的外部结果核对器
+    parameters_schema: dict[str, Any] | None = None  # 可选显式 JSON Schema（供动态工具保留原始参数契约）
+    metadata: dict[str, Any] = field(default_factory=dict)  # 工具来源、命名空间与 Schema 指纹等扩展元信息
 
     @property
     def is_async(self) -> bool:
         return inspect.iscoroutinefunction(self.func)
 
     def to_openai_schema(self) -> dict[str, Any]:
-        schema = self.args_model.model_json_schema()
+        if self.parameters_schema is not None:
+            schema = copy.deepcopy(self.parameters_schema)
+        else:
+            schema = self.args_model.model_json_schema()
         schema.pop("title", None)                # 去掉 Pydantic 自动生成的冗余 title，节省 Token
         for prop in schema.get("properties", {}).values():
-            prop.pop("title", None)
+            if isinstance(prop, dict):
+                prop.pop("title", None)
+        schema.setdefault("type", "object")
         schema.setdefault("properties", {})
         return {
             "type": "function",
@@ -194,6 +202,33 @@ class ToolRegistry:
         )
         self._tools[tool_name] = spec
         return spec
+
+    def register_spec(
+        self,
+        spec: ToolSpec,
+        *,
+        replace: bool = False,
+    ) -> ToolSpec:
+        """直接注册已构造好的 ToolSpec（供动态 MCP 工具等外部适配器复用）。"""
+        if not isinstance(spec, ToolSpec):
+            raise TypeError("spec 必须是 ToolSpec 实例")
+        if not isinstance(spec.name, str) or not spec.name.strip():
+            raise ValueError("ToolSpec.name 必须是非空字符串")
+        if not isinstance(spec.description, str) or not spec.description.strip():
+            raise ValueError(f"工具 {spec.name!r} 缺少描述")
+        if spec.output_model is not None and not (
+            isinstance(spec.output_model, type)
+            and issubclass(spec.output_model, BaseModel)
+        ):
+            raise TypeError("output_model 必须是 Pydantic BaseModel 子类或 None")
+        if not replace and spec.name in self._tools:
+            raise ValueError(f"工具 {spec.name!r} 重复注册")
+        self._tools[spec.name] = spec
+        return spec
+
+    def unregister(self, name: str) -> ToolSpec | None:
+        """注销已注册工具并返回旧 ToolSpec（不存在时返回 None）。"""
+        return self._tools.pop(name, None)
 
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)

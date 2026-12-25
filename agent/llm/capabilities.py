@@ -16,6 +16,9 @@ class ModelCapability(str, Enum):
     REASONING = "reasoning"                  # 支持显式思考链 reasoning_content
     SYSTEM_PROMPT = "system_prompt"          # 支持 system 角色消息
     JSON_MODE = "json_mode"                  # 支持基础 JSON 对象输出模式
+    VISION = "vision"                        # 支持图像多模态理解（VLM）
+    AUDIO = "audio"                          # 支持音频输入理解
+    EMBEDDING = "embedding"                  # 支持向量嵌入生成
 
 
 def _normalize_cap(cap: str | ModelCapability) -> str:
@@ -543,6 +546,7 @@ def default_capability_registry() -> ModelCapabilityRegistry:
         json_mode=True,
         max_context_tokens=128000,
         max_output_tokens=16384,
+        extra_capabilities=frozenset({ModelCapability.VISION.value}),
     )
     gpt_4o_mini = ModelProfile(
         model="gpt-4o-mini",
@@ -555,6 +559,7 @@ def default_capability_registry() -> ModelCapabilityRegistry:
         json_mode=True,
         max_context_tokens=128000,
         max_output_tokens=16384,
+        extra_capabilities=frozenset({ModelCapability.VISION.value}),
     )
     qwen_plus = ModelProfile(
         model="qwen-plus",

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from agent import __version__
 from agent.client import (
@@ -25,6 +25,12 @@ from agent.client import (
 )
 from agent.config import Config, load_config
 from agent.data_policy import DataPolicyViolationError
+from agent.governance.quota import (
+    ConcurrencyLimitExceededError,
+    QuotaExceededError,
+    RateLimitExceededError,
+    TenantGovernor,
+)
 from agent.engine import Agent, AgentEvent, collect
 from agent.engine.events import (
     EVENT_PROTOCOL_VERSION,
@@ -35,11 +41,16 @@ from agent.evaluators import HybridEvaluationPipeline, ReplyEvaluator
 from agent.execution_policy import RunBudget
 from agent.factory import build_agent
 from agent.memory import InvalidSessionId
-from agent.observability import setup_logging
+from agent.observability import MetricsRegistry, setup_logging
 from agent.run_control import RunAlreadyActiveError
 from agent.run_wait import WaitKind, WaitMismatchError
 from agent.task import TaskRequest
 from agent.tools.base import ToolContext
+from agent.triggers.webhook import (
+    WebhookAuthError,
+    WebhookNotFoundError,
+    WebhookTriggerRouter,
+)
 from app.schemas import (
     ApproveRequest,
     ChatRequest,
@@ -150,6 +161,9 @@ def create_app(
     evaluator: ReplyEvaluator | HybridEvaluationPipeline | None = None,
     evaluation_store: EvaluationRecordStore | None = None,
     identity_resolver: IdentityResolver | None = None,
+    webhook_router: WebhookTriggerRouter | None = None,
+    tenant_governor: TenantGovernor | None = None,
+    metrics_registry: MetricsRegistry | None = None,
 ) -> FastAPI:
     setup_logging()
     resolve_identity = identity_resolver or _default_identity_resolver
@@ -174,7 +188,7 @@ def create_app(
     app = FastAPI(
         title="agent-core API",
         version=__version__,
-        description="轻量级 Python AI Agent 运行时服务：SSE 流式推理、分层记忆、受控工具策略、HITL 人工审批、工作流编排与独立运行契约",
+        description="轻量级 Python AI Agent 运行时服务：SSE 流式推理、分层记忆、受控工具与 MCP 沙箱、工作流与多 Agent 编排、Webhook/指标观测与生产治理",
         lifespan=lifespan,
     )
     if client is not None:
@@ -189,6 +203,9 @@ def create_app(
             evaluation_store=evaluation_store,
         )
         app.state.config = config or Config(api_key="injected")
+    app.state.webhook_router = webhook_router
+    app.state.tenant_governor = tenant_governor
+    app.state.metrics_registry = metrics_registry or MetricsRegistry()
 
     def get_agent(request: Request) -> Agent:
         return request.app.state.agent
@@ -233,6 +250,14 @@ def create_app(
             "event_protocol_version": EVENT_PROTOCOL_VERSION,
             "tools": ag.executor.registry.names(),
         }
+
+    @app.get("/metrics")
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        reg: MetricsRegistry = request.app.state.metrics_registry
+        return PlainTextResponse(
+            content=reg.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.get(
         "/v1/sessions",
@@ -361,8 +386,43 @@ def create_app(
             req.user_id,
         )
         budget = _to_run_budget(req.budget)
+        governor: TenantGovernor | None = getattr(
+            request.app.state,
+            "tenant_governor",
+            None,
+        )
+        if governor is not None:
+            try:
+                governor.check_quota(tool_ctx.tenant_id)
+                governor.check_rate_limit(tool_ctx.tenant_id)
+                governor.acquire_concurrency(tool_ctx.tenant_id)
+            except (
+                RateLimitExceededError,
+                ConcurrencyLimitExceededError,
+                QuotaExceededError,
+            ) as exc:
+                raise _http_error(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    exc.code,
+                    str(exc),
+                ) from exc
 
         if req.stream:
+            if governor is not None:
+                async def _guarded_stream() -> AsyncIterator[AgentEvent]:
+                    try:
+                        async for ev in sdk.stream(
+                            task_req,
+                            user_id=tool_ctx.user_id,
+                            deadline_at=req.deadline_at,
+                            tool_ctx=tool_ctx,
+                            budget=budget,
+                        ):
+                            yield ev
+                    finally:
+                        governor.release_concurrency(tool_ctx.tenant_id)
+
+                return _sse_stream(_guarded_stream())
             return _sse_stream(
                 sdk.stream(
                     task_req,
@@ -401,6 +461,9 @@ def create_app(
                 "submit_rejected",
                 str(exc),
             ) from exc
+        finally:
+            if governor is not None:
+                governor.release_concurrency(tool_ctx.tenant_id)
 
         payload = view.to_record()
         if req.background:
@@ -691,6 +754,55 @@ def create_app(
                 str(exc),
             ) from exc
         return view.to_record()
+
+    @app.post("/v2/webhooks/{trigger_id}")
+    async def receive_webhook(
+        trigger_id: str,
+        request: Request,
+    ) -> dict:
+        router: WebhookTriggerRouter | None = getattr(
+            request.app.state,
+            "webhook_router",
+            None,
+        )
+        if router is None:
+            raise _http_error(
+                status.HTTP_404_NOT_FOUND,
+                "webhook_router_not_configured",
+                "服务未启用 Webhook 事件路由",
+            )
+        raw_body = await request.body()
+        try:
+            result = await router.handle_event(
+                trigger_id,
+                raw_body=raw_body,
+                headers=dict(request.headers),
+            )
+        except WebhookNotFoundError as exc:
+            raise _http_error(
+                status.HTTP_404_NOT_FOUND,
+                "webhook_not_found",
+                str(exc),
+            ) from exc
+        except WebhookAuthError as exc:
+            raise _http_error(
+                exc.status_code,
+                exc.code,
+                str(exc),
+            ) from exc
+        except WaitMismatchError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "wait_mismatch",
+                str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_webhook_payload",
+                str(exc),
+            ) from exc
+        return result.to_record()
 
     return app
 

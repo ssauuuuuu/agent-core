@@ -1,4 +1,18 @@
-"""分层记忆子包：统一导出 L1 会话存储、上下文窗口、L2 滚动摘要、L3 长期记忆与记忆门面。"""
+"""分层记忆子包：统一导出 L1 会话存储、上下文窗口、L2 滚动摘要、L3 长期记忆、知识导入、混合检索与记忆门面。"""
+from agent.memory.ingestion import (
+    ChunkConfig,
+    ClauseChunker,
+    DocumentChunk,
+    DocumentFormat,
+    DocumentIngestor,
+    IngestionBlockedError,
+    IngestionError,
+    IngestionResult,
+    RawDocument,
+    compute_content_hash,
+    load_document_from_file,
+    parse_frontmatter,
+)
 from agent.memory.knowledge import (
     AccessScope,
     ContextSourceRef,
@@ -15,6 +29,8 @@ from agent.memory.knowledge import (
     select_knowledge,
 )
 from agent.memory.long_term import (
+    FactUpsertAction,
+    FactUpsertResult,
     LongTermMemory,
     tokenize,
 )
@@ -35,6 +51,18 @@ from agent.memory.summarizer import (
     Summarizer,
     render_transcript,
 )
+from agent.memory.vector_store import (
+    CallableReranker,
+    DeterministicHashEmbeddingProvider,
+    EmbeddingProvider,
+    HybridKnowledgeStore,
+    HybridSearchConfig,
+    OpenAICompatibleEmbeddingProvider,
+    PolicyEnforcingEmbeddingProvider,
+    Reranker,
+    cosine_similarity,
+    reciprocal_rank_fusion,
+)
 from agent.memory.window import (
     MISSING_TOOL_RESULT,
     ContextWindowBuilder,
@@ -45,11 +73,26 @@ from agent.memory.window import (
 
 __all__ = [
     "AccessScope",
+    "CallableReranker",
+    "ChunkConfig",
+    "ClauseChunker",
     "ContextBundle",
     "ContextSourceRef",
     "ContextWindowBuilder",
+    "DeterministicHashEmbeddingProvider",
+    "DocumentChunk",
+    "DocumentFormat",
+    "DocumentIngestor",
+    "EmbeddingProvider",
+    "FactUpsertAction",
+    "FactUpsertResult",
+    "HybridKnowledgeStore",
+    "HybridSearchConfig",
     "InMemoryKnowledgeStore",
     "InMemorySessionStore",
+    "IngestionBlockedError",
+    "IngestionError",
+    "IngestionResult",
     "InvalidSessionId",
     "JsonFileSessionStore",
     "KnowledgeError",
@@ -62,13 +105,21 @@ __all__ = [
     "LongTermMemory",
     "MISSING_TOOL_RESULT",
     "MemoryManager",
+    "OpenAICompatibleEmbeddingProvider",
+    "PolicyEnforcingEmbeddingProvider",
+    "RawDocument",
+    "Reranker",
     "SUMMARY_PROMPT",
     "ScoredKnowledge",
     "SelectedKnowledgeEntry",
     "SessionStore",
     "Summarizer",
     "WindowSelection",
-    "load_legacy_messages",
+    "compute_content_hash",
+    "cosine_similarity",
+    "load_document_from_file",
+    "parse_frontmatter",
+    "reciprocal_rank_fusion",
     "render_transcript",
     "sanitize",
     "select_knowledge",
