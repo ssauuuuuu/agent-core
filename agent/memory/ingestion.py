@@ -461,8 +461,12 @@ def _detect_heading_or_clause(
             and len(rest) <= 40
             and not any(p in rest for p in ("。", "；", "！", "？"))
         )
-        if rest and not rest[0].isdigit() and (
-            md_level > 0 or not has_active_clause or is_short_heading
+        if rest and (
+            md_level > 0
+            or (
+                not rest[0].isdigit()
+                and (not has_active_clause or is_short_heading)
+            )
         ):
             return "clause", md_level or 3, code, rest
 
