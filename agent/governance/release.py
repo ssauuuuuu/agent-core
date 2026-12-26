@@ -169,7 +169,7 @@ class CanaryRouter:
                     stable_version=plan.previous_stable_version,
                     canary_version=None,
                     canary_weight=0.0,
-                    previous_stable_version=plan.stable_version,
+                    previous_stable_version=None,
                 )
             else:
                 rolled = plan
@@ -342,6 +342,12 @@ class KillSwitchHook(BaseExtension):
         return HookDecision.allow()
 
     def before_tool(self, ctx: HookContext) -> HookDecision:
+        frozen, freeze_reason = self.switch.is_globally_frozen()
+        if frozen:
+            return HookDecision.block(
+                reason=f"全局应急熔断已开启: {freeze_reason}",
+                code="kill_switch_global_freeze",
+            )
         tool_name = str(ctx.payload.get("tool_name") or ctx.payload.get("name") or "")
         if tool_name:
             disabled, reason = self.switch.is_tool_disabled(tool_name)

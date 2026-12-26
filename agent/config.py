@@ -103,6 +103,16 @@ class Config:
             raise ConfigError("CONTEXT_MAX_TOKENS 过小（至少 500）")
         if not 0.0 <= self.temperature <= 2.0:
             raise ConfigError("LLM_TEMPERATURE 必须在 0~2 之间")
+        if self.max_retries < 1:
+            raise ConfigError("LLM_MAX_RETRIES 必须 >= 1")
+        if self.request_timeout <= 0:
+            raise ConfigError("LLM_REQUEST_TIMEOUT 必须 > 0")
+        if self.tool_timeout <= 0:
+            raise ConfigError("TOOL_TIMEOUT 必须 > 0")
+        if self.tool_max_concurrency < 1:
+            raise ConfigError("TOOL_MAX_CONCURRENCY 必须 >= 1")
+        if self.max_input_chars < 1 or self.tool_max_output_chars < 1:
+            raise ConfigError("输入与工具输出字符上限必须 >= 1")
         return self
 
 

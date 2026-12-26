@@ -136,7 +136,7 @@ def build_agent(
     tracer = Tracer(
         exporters
         if exporters is not None
-        else [JsonlTraceExporter(config.traces_dir)]
+        else [JsonlTraceExporter(config.traces_dir, data_policy=data_policy)]
     )
     return Agent(
         llm=llm,

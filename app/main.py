@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+import hmac
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -41,8 +42,10 @@ from agent.evaluators import HybridEvaluationPipeline, ReplyEvaluator
 from agent.execution_policy import RunBudget
 from agent.factory import build_agent
 from agent.memory import InvalidSessionId
-from agent.observability import MetricsRegistry, setup_logging
+from agent.observability import JsonlTraceExporter, MetricsRegistry, OtelTraceExporter, setup_logging
 from agent.run_control import RunAlreadyActiveError
+from agent.run_lifecycle import InvalidPhaseTransitionError
+from agent.run_store import InvalidRunIdError
 from agent.run_wait import WaitKind, WaitMismatchError
 from agent.task import TaskRequest
 from agent.tools.base import ToolContext
@@ -172,7 +175,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         if getattr(app.state, "agent", None) is None:
             cfg = config or load_config()
-            built_agent = build_agent(cfg)
+            built_agent = build_agent(
+                cfg,
+                exporters=[
+                    JsonlTraceExporter(cfg.traces_dir),
+                    OtelTraceExporter(metrics=app.state.metrics_registry),
+                ],
+            )
             app.state.config = cfg
             app.state.agent = built_agent
             app.state.client = AgentClient(
@@ -225,7 +234,7 @@ def create_app(
         token = x_api_key
         if not token and authorization and authorization.lower().startswith("bearer "):
             token = authorization[7:].strip()
-        if token not in allowed:
+        if not token or not any(hmac.compare_digest(token, key) for key in allowed):
             raise _http_error(
                 status.HTTP_401_UNAUTHORIZED,
                 "invalid_api_key",
@@ -483,6 +492,18 @@ def create_app(
     ) -> dict:
         try:
             view = await sdk.get_run(run_id)
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,
@@ -504,6 +525,18 @@ def create_app(
                 run_id,
                 raise_if_not_terminal=True,
             )
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,
@@ -620,6 +653,18 @@ def create_app(
                 budget=budget,
             )
             view = await handle.status()
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,
@@ -652,6 +697,18 @@ def create_app(
     ) -> dict:
         try:
             current = await sdk.get_run(run_id)
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,
@@ -698,6 +755,18 @@ def create_app(
     ) -> dict:
         try:
             current = await sdk.get_run(run_id)
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,
@@ -747,6 +816,18 @@ def create_app(
                 run_id,
                 reason=reason,
             )
+        except InvalidRunIdError as exc:
+            raise _http_error(
+                status.HTTP_400_BAD_REQUEST,
+                "invalid_run_id",
+                str(exc),
+            ) from exc
+        except InvalidPhaseTransitionError as exc:
+            raise _http_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_phase_transition",
+                str(exc),
+            ) from exc
         except RunNotFoundClientError as exc:
             raise _http_error(
                 status.HTTP_404_NOT_FOUND,

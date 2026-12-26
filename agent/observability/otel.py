@@ -148,7 +148,12 @@ class MetricsRegistry:
             lines.append(f"# HELP {ns}_errors_by_code_total Errors grouped by error code.")
             lines.append(f"# TYPE {ns}_errors_by_code_total counter")
             for code, cnt in sorted(snap["errors_by_code"].items()):
-                safe_code = code.replace('"', '\\"')
+                safe_code = (
+                    code.replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("\n", "\\n")
+                    .replace("\r", "")
+                )
                 lines.append(f'{ns}_errors_by_code_total{{code="{safe_code}"}} {cnt}')
         return "\n".join(lines) + "\n"
 
@@ -168,6 +173,7 @@ class OtelTraceExporter:
         metrics: MetricsRegistry | None = None,
         sink: Callable[[dict[str, Any]], None] | None = None,
         cost_per_1k_tokens_usd: float = 0.002,
+        max_retained_batches: int = 200,
     ) -> None:
         self.service_name = service_name
         self.data_policy: DataEgressPolicy = (
@@ -176,6 +182,7 @@ class OtelTraceExporter:
         self.metrics = metrics
         self.sink = sink
         self.cost_per_1k_tokens_usd = cost_per_1k_tokens_usd
+        self.max_retained_batches = max(0, int(max_retained_batches))
         self.exported_batches: list[dict[str, Any]] = []
         self._lock = threading.Lock()
 
@@ -256,8 +263,11 @@ class OtelTraceExporter:
             safe["attributes"] = attrs
 
         otlp = self._build_otlp_payload(safe)
-        with self._lock:
-            self.exported_batches.append(otlp)
+        if self.max_retained_batches > 0:
+            with self._lock:
+                self.exported_batches.append(otlp)
+                if len(self.exported_batches) > self.max_retained_batches:
+                    del self.exported_batches[: len(self.exported_batches) - self.max_retained_batches]
 
         if self.metrics is not None:
             tokens = int((trace.usage or {}).get("total_tokens") or 0)

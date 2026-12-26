@@ -590,6 +590,32 @@ class FunctionStep:
                     records=(rec,),
                 )
             duration_ms = (time.perf_counter() - started) * 1000
+            if isinstance(value, StepResult):
+                records = value.records
+                if not records:
+                    records = (
+                        StepExecutionRecord(
+                            step_name=self.name,
+                            step_kind=self.kind,
+                            path=path,
+                            status=value.status,
+                            run_id=ctx.run_id,
+                            duration_ms=duration_ms,
+                            error=value.error,
+                            metadata=dict(value.metadata),
+                        ),
+                    )
+                sp.update(status=value.status.value)
+                return StepResult(
+                    status=value.status,
+                    output=value.output,
+                    error=value.error,
+                    wait_payload=value.wait_payload,
+                    records=records,
+                    child_run_ids=value.child_run_ids,
+                    sources=value.sources,
+                    metadata=value.metadata,
+                )
             rec = StepExecutionRecord(
                 step_name=self.name,
                 step_kind=self.kind,
@@ -872,7 +898,17 @@ class BranchStep:
             path=path,
         ) as sp:
             try:
-                chosen_key = str(self.selector(ctx))
+                locked_branch = (
+                    ctx.resume_state.get("branch_key")
+                    if isinstance(ctx.resume_state, dict)
+                    and ctx.resume_state.get("branch_path") == path
+                    else None
+                )
+                chosen_key = (
+                    str(locked_branch)
+                    if locked_branch is not None
+                    else str(self.selector(ctx))
+                )
             except Exception as exc:
                 duration_ms = (time.perf_counter() - started) * 1000
                 err = StepError(
@@ -948,8 +984,11 @@ class BranchStep:
             )
             if child_res.status is StepStatus.WAITING:
                 assert child_res.wait_payload is not None
+                wrapped_wait = dict(child_res.wait_payload)
+                wrapped_wait.setdefault("branch_key", chosen_key)
+                wrapped_wait.setdefault("branch_path", path)
                 return StepResult.waiting(
-                    child_res.wait_payload,
+                    wrapped_wait,
                     output={
                         "branch": chosen_key,
                         "output": child_res.output,
@@ -1697,7 +1736,18 @@ class SubWorkflowStep:
             if self.input_mapper is not None
             else dict(ctx.inputs)
         )
+        prior_completed: list[str] = []
         sub_outputs: dict[str, Any] = {}
+        waiting_sub_step: str | None = None
+        if (
+            isinstance(ctx.resume_state, dict)
+            and ctx.resume_state.get("sub_workflow_path") == path
+        ):
+            prior_completed = list(ctx.resume_state.get("sub_completed_steps") or [])
+            sub_outputs = dict(ctx.resume_state.get("sub_outputs") or {})
+            raw_ws = ctx.resume_state.get("waiting_sub_step")
+            waiting_sub_step = str(raw_ws) if isinstance(raw_ws, str) else None
+        completed_sub_set = set(prior_completed)
         sub_ctx = ctx.child(
             workflow_id=self.workflow.workflow_id,
             inputs=sub_inputs,
@@ -1719,6 +1769,13 @@ class SubWorkflowStep:
         ) as sp:
             for step in self.workflow.steps:
                 sub_ctx.check_cancelled()
+                if step.name in completed_sub_set:
+                    continue
+                sub_ctx.resume_state = (
+                    ctx.resume_state
+                    if (waiting_sub_step is None or step.name == waiting_sub_step)
+                    else None
+                )
                 res = await step.execute(sub_ctx)
                 all_records.extend(res.records)
                 _merge_unique_ids(
@@ -1744,8 +1801,13 @@ class SubWorkflowStep:
                         )
                     )
                     sp.update(status=StepStatus.WAITING.value)
+                    wrapped_wait = dict(res.wait_payload)
+                    wrapped_wait["sub_workflow_path"] = path
+                    wrapped_wait["sub_completed_steps"] = list(prior_completed)
+                    wrapped_wait["sub_outputs"] = _to_json_safe(sub_outputs)
+                    wrapped_wait["waiting_sub_step"] = step.name
                     return StepResult.waiting(
-                        res.wait_payload,
+                        wrapped_wait,
                         output=dict(sub_outputs),
                         records=tuple(all_records),
                         child_run_ids=tuple(child_ids),
@@ -1779,6 +1841,9 @@ class SubWorkflowStep:
                     )
                 if res.status is StepStatus.SUCCEEDED:
                     sub_outputs[step.name] = res.output
+                prior_completed.append(step.name)
+                completed_sub_set.add(step.name)
+                waiting_sub_step = None
 
             mapped = (
                 self.output_mapper(sub_outputs)
@@ -2007,6 +2072,7 @@ class WorkflowRunner:
                     res.wait_payload.get("wait_kind") or WaitKind.APPROVAL.value
                 ).upper()
                 is_external_signal = raw_wait_kind == WaitKind.EXTERNAL_SIGNAL.value
+                is_user_input = raw_wait_kind == WaitKind.USER_INPUT.value
                 pending_tools = [dict(t) for t in res.wait_payload.get("pending_tools") or []]
                 checkpoint = {
                     "workflow_id": workflow.workflow_id,
@@ -2047,19 +2113,44 @@ class WorkflowRunner:
                     wait_reason = f"step_waiting_signal:{step.name}"
                     trace_status = "waiting_external_signal"
                     hook_outcome = "waiting_external_signal"
+                elif is_user_input:
+                    req_fields = [
+                        str(f).strip()
+                        for f in (res.wait_payload.get("required_fields") or [])
+                        if str(f).strip()
+                    ]
+                    wait_rec = WaitRecord.for_user_input(
+                        prompt=str(
+                            res.wait_payload.get("prompt")
+                            or f"步骤 '{step.name}' 需要补充输入信息"
+                        ),
+                        required_fields=req_fields,
+                    )
+                    wait_rec.payload["waiting_top_step"] = step.name
+                    if res.wait_payload.get("metadata"):
+                        wait_rec.payload["metadata"] = _to_json_safe(
+                            res.wait_payload["metadata"]
+                        )
+                    wait_reason = f"step_waiting_user_input:{step.name}"
+                    trace_status = "waiting_user_input"
+                    hook_outcome = "waiting_user_input"
                 else:
                     tool_call_ids = list(res.wait_payload.get("tool_call_ids") or [])
                     if not tool_call_ids:
                         tool_call_ids = [f"approval_{step.name}"]
                     wait_rec = WaitRecord(
                         kind=WaitKind.APPROVAL,
-                        prompt=f"步骤 '{step.name}' 等待高危操作人工审批",
+                        prompt=str(
+                            res.wait_payload.get("prompt")
+                            or f"步骤 '{step.name}' 等待高危操作人工审批"
+                        ),
                         payload={
                             "tool_call_ids": tool_call_ids,
                             "pending_tools": _to_json_safe(pending_tools),
                             "waiting_top_step": step.name,
                             "child_run_id": res.wait_payload.get("child_run_id"),
                             "child_wait_id": res.wait_payload.get("child_wait_id"),
+                            "review_card": _to_json_safe(res.wait_payload.get("review_card")),
                         },
                     )
                     wait_reason = f"step_waiting_approval:{step.name}"
@@ -2510,6 +2601,7 @@ class WorkflowRunner:
         *,
         approve: bool | None = None,
         decisions: dict[str, bool] | None = None,
+        approval_metadata: dict[str, Any] | None = None,
         tool_ctx: ToolContext | None = None,
     ) -> WorkflowResult:
         """从持久化的 checkpoint 与 pending_wait 恢复审批挂起的 Workflow 运行。"""
@@ -2538,10 +2630,14 @@ class WorkflowRunner:
             if decisions is None
             else dict(decisions)
         )
+        safe_meta = _to_json_safe(approval_metadata or {})
         resume_input = ResumeInput(
             wait_id=wait_rec.wait_id,
             kind=WaitKind.APPROVAL,
-            payload={"decisions": effective_decisions},
+            payload={
+                "decisions": effective_decisions,
+                "metadata": safe_meta,
+            },
         )
         waiting_payload = dict(checkpoint.get("waiting_payload") or {})
         user_id = str(checkpoint.get("user_id") or "default")
@@ -2549,7 +2645,7 @@ class WorkflowRunner:
             f"workflow.{workflow.workflow_id}.resume",
             session_id=rec.session_id,
             user_id=user_id,
-            input={"decisions": effective_decisions},
+            input={"decisions": effective_decisions, "metadata": safe_meta},
         )
         return await self._run_guarded(
             workflow,
@@ -2571,10 +2667,93 @@ class WorkflowRunner:
             resume_input=resume_input,
             waiting_top_step=checkpoint.get("waiting_top_step"),
             resume_state={
+                "wait_kind": WaitKind.APPROVAL.value,
                 "step_name": waiting_payload.get("step_name"),
                 "step_path": waiting_payload.get("step_path"),
                 "child_run_id": waiting_payload.get("child_run_id"),
                 "decisions": effective_decisions,
+                "approval_metadata": safe_meta,
+                "branch_key": waiting_payload.get("branch_key"),
+                "branch_path": waiting_payload.get("branch_path"),
+                "sub_workflow_path": waiting_payload.get("sub_workflow_path"),
+                "sub_completed_steps": list(waiting_payload.get("sub_completed_steps") or []),
+                "sub_outputs": dict(waiting_payload.get("sub_outputs") or {}),
+                "waiting_sub_step": waiting_payload.get("waiting_sub_step"),
+            },
+        )
+
+    async def resume_user_input(
+        self,
+        workflow: Workflow,
+        run_id: str,
+        *,
+        payload: dict[str, Any],
+        wait_id: str | None = None,
+        tool_ctx: ToolContext | None = None,
+    ) -> WorkflowResult:
+        """从持久化的 checkpoint 与 USER_INPUT 等待单恢复等待补输入的 Workflow 运行。"""
+        rec = await self.run_store.get(run_id)
+        if rec.phase is not RunPhase.WAITING:
+            raise WaitMismatchError(
+                f"运行 {run_id} 当前阶段为 {rec.phase.value}，无法恢复补输入"
+            )
+        wait_rec = get_pending_wait(rec)
+        if wait_rec is None or wait_rec.kind is not WaitKind.USER_INPUT:
+            raise WaitMismatchError(f"运行 {run_id} 缺少有效的 USER_INPUT 等待记录")
+        checkpoint = rec.checkpoint
+        if not isinstance(checkpoint, dict):
+            raise WorkflowError(f"运行 {run_id} 缺少 Workflow 检查点数据")
+        if checkpoint.get("workflow_id") != workflow.workflow_id:
+            raise WorkflowError(
+                f"检查点属于 workflow '{checkpoint.get('workflow_id')}'，"
+                f"与当前 '{workflow.workflow_id}' 不匹配"
+            )
+        target_wait_id = wait_id if wait_id is not None else wait_rec.wait_id
+        safe_payload = _to_json_safe(payload)
+        resume_input = ResumeInput(
+            wait_id=target_wait_id,
+            kind=WaitKind.USER_INPUT,
+            payload=safe_payload,
+        )
+        validate_resume_input(wait_rec, resume_input)
+        waiting_payload = dict(checkpoint.get("waiting_payload") or {})
+        user_id = str(checkpoint.get("user_id") or "default")
+        trace = self.tracer.start_trace(
+            f"workflow.{workflow.workflow_id}.resume_user_input",
+            session_id=rec.session_id,
+            user_id=user_id,
+            input={"payload_keys": sorted(safe_payload.keys())},
+        )
+        return await self._run_guarded(
+            workflow,
+            run_id=run_id,
+            session_id=rec.session_id,
+            user_id=user_id,
+            inputs=dict(checkpoint.get("inputs") or {}),
+            outputs=dict(checkpoint.get("outputs") or {}),
+            completed_steps=list(checkpoint.get("completed_steps") or []),
+            step_records=[
+                StepExecutionRecord.from_record(item)
+                for item in checkpoint.get("step_records") or []
+            ],
+            child_run_ids=list(checkpoint.get("child_run_ids") or []),
+            sources=list(checkpoint.get("sources") or []),
+            tool_ctx=tool_ctx,
+            trace=trace,
+            is_resume=True,
+            resume_input=resume_input,
+            waiting_top_step=checkpoint.get("waiting_top_step"),
+            resume_state={
+                "wait_kind": WaitKind.USER_INPUT.value,
+                "step_name": waiting_payload.get("step_name"),
+                "step_path": waiting_payload.get("step_path"),
+                "user_input": copy.deepcopy(safe_payload),
+                "branch_key": waiting_payload.get("branch_key"),
+                "branch_path": waiting_payload.get("branch_path"),
+                "sub_workflow_path": waiting_payload.get("sub_workflow_path"),
+                "sub_completed_steps": list(waiting_payload.get("sub_completed_steps") or []),
+                "sub_outputs": dict(waiting_payload.get("sub_outputs") or {}),
+                "waiting_sub_step": waiting_payload.get("waiting_sub_step"),
             },
         )
 

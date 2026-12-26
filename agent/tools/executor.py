@@ -783,11 +783,20 @@ class ToolExecutor:
                                 },
                             )
                             final_result = bound_finish(
-                                content=f"[临时工具故障] 工具 '{spec.name}' 暂时不可用: {type(exc).__name__}: {exc}",
+                                content=(
+                                    f"[临时工具故障·状态未知] 副作用工具 '{spec.name}' 遇临时故障，后台可能已完成写入，禁止盲目重试，请核对回执: {type(exc).__name__}: {exc}"
+                                    if is_side_effect
+                                    else f"[临时工具故障] 工具 '{spec.name}' 暂时不可用: {type(exc).__name__}: {exc}"
+                                ),
                                 ok=False,
                                 error_type="transient_error",
-                                status=ToolResultStatus.FAILED,
+                                status=(
+                                    ToolResultStatus.UNKNOWN
+                                    if is_side_effect
+                                    else ToolResultStatus.FAILED
+                                ),
                                 error=err,
+                                needs_verification=is_side_effect,
                             )
                     else:
                         logger.exception("工具 %s 运行异常", spec.name)

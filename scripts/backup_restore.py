@@ -174,6 +174,10 @@ def restore_backup(
     if target_sqlite_db is not None and "database.sqlite" in (manifest.get("files") or {}):
         dst_db = Path(target_sqlite_db)
         dst_db.parent.mkdir(parents=True, exist_ok=True)
+        for wal_suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{dst_db}{wal_suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
         shutil.copy2(bdir / "database.sqlite", dst_db)
         report["restored_db"] = str(dst_db)
         report["readonly_check"] = verify_restored_sqlite(
@@ -185,11 +189,25 @@ def restore_backup(
         root = Path(target_data_root)
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as stage:
+            stage_root = Path(stage).resolve()
             with tarfile.open(bdir / "data_dirs.tar.gz", "r:gz") as tar:
                 for member in tar.getmembers():
-                    if member.name.startswith("/") or ".." in Path(member.name).parts:
+                    if not (member.isfile() or member.isdir()):
+                        raise BackupIntegrityError(
+                            f"拒绝非常规文件归档项（禁止软链接/硬链接/设备）: {member.name}"
+                        )
+                    member_path = Path(member.name)
+                    if (
+                        member.name.startswith(("/", "\\"))
+                        or member_path.is_absolute()
+                        or ".." in member_path.parts
+                        or (member_path.parts and ":" in member_path.parts[0])
+                    ):
                         raise BackupIntegrityError(f"拒绝不安全归档路径: {member.name}")
-                tar.extractall(stage)
+                    resolved = (stage_root / member_path).resolve()
+                    if not resolved.is_relative_to(stage_root):
+                        raise BackupIntegrityError(f"拒绝越界归档路径: {member.name}")
+                tar.extractall(stage, filter="data")
             for item in Path(stage).iterdir():
                 dest = root / item.name
                 if dest.exists():

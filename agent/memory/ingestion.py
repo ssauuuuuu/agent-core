@@ -846,8 +846,8 @@ class DocumentIngestor:
         self.chunker = chunker or ClauseChunker()
         self.data_policy: DataEgressPolicy = data_policy or AllowAllDataPolicy()
         self.scrubber = scrubber
-        # source_id -> (version, content_hash) 用于同版本幂等跳过
-        self._ingested_state: dict[str, tuple[str, str]] = {}
+        # (id(store), tenant_id, source_id) -> (version, content_hash) 用于同版本幂等跳过
+        self._ingested_state: dict[tuple[int, str | None, str], tuple[str, str]] = {}
 
     def _sanitize_chunk_text(
         self,
@@ -966,7 +966,8 @@ class DocumentIngestor:
             doc.content,
             prefix="doc_",
         )
-        prev_state = self._ingested_state.get(doc.source_id)
+        state_key = (id(store), doc.scope.tenant_id, doc.source_id)
+        prev_state = self._ingested_state.get(state_key)
         if (
             skip_if_unchanged
             and prev_state is not None
@@ -993,17 +994,27 @@ class DocumentIngestor:
 
             revoked_count = 0
             if replace_previous_version:
-                revoked_count = store.revoke_source(
-                    doc.source_id,
-                    reason=f"superseded_by:{doc.version}",
-                )
+                import inspect
+
+                revoke_sig = inspect.signature(store.revoke_source)
+                if "tenant_id" in revoke_sig.parameters:
+                    revoked_count = store.revoke_source(
+                        doc.source_id,
+                        reason=f"superseded_by:{doc.version}",
+                        tenant_id=doc.scope.tenant_id,
+                    )
+                else:
+                    revoked_count = store.revoke_source(
+                        doc.source_id,
+                        reason=f"superseded_by:{doc.version}",
+                    )
 
             item_ids: list[str] = []
             for item in items:
                 saved = store.add(item)
                 item_ids.append(saved.item_id)
 
-            self._ingested_state[doc.source_id] = (doc.version, doc_hash)
+            self._ingested_state[state_key] = (doc.version, doc_hash)
             sp.update(
                 chunk_count=len(item_ids),
                 revoked_previous_count=revoked_count,

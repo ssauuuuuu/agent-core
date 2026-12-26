@@ -599,9 +599,11 @@ class AgentClient:
                 ):
                     events_buf.append(ev)
                     if ev.type == RUN_START:
-                        holder["run_id"] = ev.data.get("run_id")
+                        rid_val = ev.data.get("run_id")
                         holder["trace_id"] = ev.data.get("trace_id")
-                        started.set()
+                        if isinstance(rid_val, str) and rid_val.strip():
+                            holder["run_id"] = rid_val
+                            started.set()
                     yield ev
 
             try:
@@ -641,8 +643,17 @@ class AgentClient:
         if holder["error"] is not None and not holder["run_id"]:
             raise holder["error"]
         run_id = holder["run_id"]
-        assert isinstance(run_id, str)
-        self._tasks[run_id] = task
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise AgentClientError("后台任务提交失败: 未生成有效 run_id")
+        if not task.done():
+            self._tasks[run_id] = task
+            task.add_done_callback(
+                lambda done_t, _rid=run_id: (
+                    self._tasks.pop(_rid, None)
+                    if self._tasks.get(_rid) is done_t
+                    else None
+                )
+            )
         self._request_meta[run_id] = {
             "request_id": req.request_id,
             "user_query": prompt,

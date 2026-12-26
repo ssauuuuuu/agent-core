@@ -293,6 +293,15 @@ class KnowledgeItem:
         current = time.time() if now is None else float(now)
         return current >= self.expires_at
 
+    def is_effective(self, now: float | None = None) -> bool:
+        raw_eff = self.metadata.get("effective_from")
+        if raw_eff is None or isinstance(raw_eff, bool):
+            return True
+        if isinstance(raw_eff, (int, float)) and math.isfinite(float(raw_eff)):
+            current = time.time() if now is None else float(now)
+            return current >= float(raw_eff)
+        return True
+
     def to_record(self) -> dict[str, Any]:
         return {
             "item_id": self.item_id,
@@ -617,9 +626,10 @@ def select_knowledge(
     *,
     requester: AccessScope | None = None,
     policy: KnowledgePolicy | None = None,
+    metadata_filter: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> KnowledgeSelection:
-    """按 访问范围 → 撤回策略 → 过期策略 → 条数/Token 预算 的固定顺序筛选知识条目。"""
+    """按 访问范围 → 生效时间 → 撤回策略 → 过期策略 → 条数/Token 预算 的固定顺序筛选知识条目。"""
     active_scope = requester or AccessScope()
     active_policy = policy or KnowledgePolicy()
     current_time = time.time() if now is None else float(now)
@@ -629,6 +639,7 @@ def select_knowledge(
             query,
             top_k=None,
             requester=active_scope,
+            metadata_filter=metadata_filter,
             include_scope_denied=True,
         )
     else:
@@ -636,19 +647,83 @@ def select_knowledge(
             query,
             top_k=None,
         )
+        if metadata_filter:
+            filtered: list[ScoredKnowledge] = []
+            for cand in candidates:
+                matched = True
+                for key, expected in metadata_filter.items():
+                    if key == "source_id":
+                        actual: Any = cand.item.source.source_id
+                    elif key == "kind":
+                        actual = cand.item.source.kind
+                    elif key == "version":
+                        actual = cand.item.source.version
+                    else:
+                        actual = cand.item.metadata.get(key)
+                    if callable(expected):
+                        if not expected(actual):
+                            matched = False
+                            break
+                    elif isinstance(expected, (set, frozenset, list, tuple)):
+                        if isinstance(actual, (list, tuple, set, frozenset)):
+                            if not (set(actual) & set(expected)):
+                                matched = False
+                                break
+                        elif actual not in expected:
+                            matched = False
+                            break
+                    elif actual != expected:
+                        matched = False
+                        break
+                if matched:
+                    filtered.append(cand)
+            candidates = filtered
     selected: list[SelectedKnowledgeEntry] = []
     excluded: list[ContextSourceRef] = []
     tokens_used = 0
 
     for cand in candidates:
         item = cand.item
-        # 1. 访问范围优先拦截，防止跨租户/越权探测已撤回或过期条目
+        # 1. 访问范围优先拦截，防止跨租户/越权探测已撤回或过期条目；跨租户拒访条目脱敏元数据
         if not item.scope.allows(active_scope):
+            cross_tenant = (
+                item.scope.tenant_id is not None
+                and item.scope.tenant_id != active_scope.tenant_id
+            )
+            if cross_tenant:
+                excluded.append(
+                    ContextSourceRef(
+                        layer="KNOWLEDGE",
+                        source_id="[redacted]",
+                        item_id=item.item_id,
+                        kind=item.source.kind,
+                        title="",
+                        version="",
+                        uri="",
+                        status="excluded",
+                        reason="scope_denied",
+                        score=0.0,
+                        tokens=0,
+                    )
+                )
+            else:
+                excluded.append(
+                    _make_ref(
+                        item,
+                        status="excluded",
+                        reason="scope_denied",
+                        score=cand.score,
+                    )
+                )
+            continue
+
+        # 1.5 尚未到生效时间的未来条款不进入有效上下文
+        if not item.is_effective(current_time):
             excluded.append(
                 _make_ref(
                     item,
                     status="excluded",
-                    reason="scope_denied",
+                    reason="not_yet_effective",
                     score=cand.score,
                 )
             )

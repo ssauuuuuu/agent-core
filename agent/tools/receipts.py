@@ -264,11 +264,15 @@ def _ensure_same_args(
     existing: ActionReceipt,
     incoming: ActionReceipt,
 ) -> None:
-    if existing.args_digest != incoming.args_digest:
+    if (
+        existing.tenant_id != incoming.tenant_id
+        or existing.tool_name != incoming.tool_name
+        or existing.args_digest != incoming.args_digest
+    ):
         raise ActionKeyConflictError(
             action_key=existing.action_key,
-            expected_digest=existing.args_digest,
-            actual_digest=incoming.args_digest,
+            expected_digest=f"{existing.tenant_id}:{existing.tool_name}:{existing.args_digest}",
+            actual_digest=f"{incoming.tenant_id}:{incoming.tool_name}:{incoming.args_digest}",
         )
 
 

@@ -355,17 +355,21 @@ class PostgresSessionStore:
         safe_sid = validate_session_id(state.session_id)
         raw_str = json.dumps(state.to_record(), ensure_ascii=False)
         now = time.time()
-        self.backend.execute(
+        rc = self.backend.execute(
             """
             INSERT INTO sessions (session_id, tenant_id, payload_json, updated_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
-                tenant_id = excluded.tenant_id,
                 payload_json = excluded.payload_json,
                 updated_at = excluded.updated_at
+            WHERE sessions.tenant_id = excluded.tenant_id
             """,
             (safe_sid, tenant_id, raw_str, now),
         )
+        if rc == 0:
+            raise PermissionError(
+                f"拒绝跨租户覆盖会话 '{safe_sid}'（调用方租户: {tenant_id}）"
+            )
         if self.cache is not None:
             self.cache.set(
                 self._cache_key(safe_sid),
@@ -509,18 +513,18 @@ class PostgresRunStore:
                     rc = self.backend.execute(
                         """
                         UPDATE runs
-                        SET session_id = ?, tenant_id = ?, phase = ?, row_version = row_version + 1,
+                        SET session_id = ?, phase = ?, row_version = row_version + 1,
                             updated_at = ?, payload_json = ?
-                        WHERE run_id = ? AND row_version = ?
+                        WHERE run_id = ? AND row_version = ? AND tenant_id = ?
                         """,
                         (
                             record.session_id,
-                            explicit_tenant,
                             record.phase.value,
                             record.updated_at,
                             raw_str,
                             record.run_id,
                             expected_row_version,
+                            explicit_tenant,
                         ),
                     )
                 else:
@@ -545,17 +549,17 @@ class PostgresRunStore:
                 new_ver = expected_row_version + 1
         else:
             if explicit_tenant is not None:
-                self.backend.execute(
+                rc = self.backend.execute(
                     """
                     INSERT INTO runs (run_id, session_id, tenant_id, phase, row_version, created_at, updated_at, payload_json)
                     VALUES (?, ?, ?, ?, 1, ?, ?, ?)
                     ON CONFLICT(run_id) DO UPDATE SET
                         session_id = excluded.session_id,
-                        tenant_id = excluded.tenant_id,
                         phase = excluded.phase,
                         row_version = runs.row_version + 1,
                         updated_at = excluded.updated_at,
                         payload_json = excluded.payload_json
+                    WHERE runs.tenant_id = excluded.tenant_id
                     """,
                     (
                         record.run_id,
@@ -567,6 +571,10 @@ class PostgresRunStore:
                         raw_str,
                     ),
                 )
+                if rc == 0:
+                    raise PermissionError(
+                        f"拒绝跨租户覆盖运行 '{record.run_id}'（调用方租户: {explicit_tenant}）"
+                    )
             else:
                 self.backend.execute(
                     """
@@ -727,7 +735,7 @@ class PostgresActionReceiptStore:
         saved = receipt.clone()
         saved.updated_at = time.time()
         raw_str = json.dumps(saved.to_record(), ensure_ascii=False)
-        self.backend.execute(
+        rc = self.backend.execute(
             """
             INSERT INTO action_receipts
                 (action_key, run_id, session_id, tenant_id, tool_name, args_digest, status, created_at, updated_at, payload_json)
@@ -735,12 +743,12 @@ class PostgresActionReceiptStore:
             ON CONFLICT(action_key) DO UPDATE SET
                 run_id = excluded.run_id,
                 session_id = excluded.session_id,
-                tenant_id = excluded.tenant_id,
                 tool_name = excluded.tool_name,
                 args_digest = excluded.args_digest,
                 status = excluded.status,
                 updated_at = excluded.updated_at,
                 payload_json = excluded.payload_json
+            WHERE action_receipts.tenant_id = excluded.tenant_id
             """,
             (
                 saved.action_key,
@@ -755,6 +763,10 @@ class PostgresActionReceiptStore:
                 raw_str,
             ),
         )
+        if rc == 0:
+            raise PermissionError(
+                f"拒绝跨租户覆盖回执 '{saved.action_key}'（调用方租户: {saved.tenant_id}）"
+            )
 
     def _claim_sync(self, receipt: ActionReceipt) -> tuple[ActionReceipt, bool]:
         validate_action_key(receipt.action_key)
@@ -787,11 +799,15 @@ class PostgresActionReceiptStore:
         existing = self._get_sync(receipt.action_key)
         if existing is None:
             raise RuntimeError(f"回执 {receipt.action_key} 唯一冲突后读取失败")
-        if existing.args_digest != receipt.args_digest:
+        if (
+            existing.tenant_id != receipt.tenant_id
+            or existing.tool_name != receipt.tool_name
+            or existing.args_digest != receipt.args_digest
+        ):
             raise ActionKeyConflictError(
                 action_key=existing.action_key,
-                expected_digest=existing.args_digest,
-                actual_digest=receipt.args_digest,
+                expected_digest=f"{existing.tenant_id}:{existing.tool_name}:{existing.args_digest}",
+                actual_digest=f"{receipt.tenant_id}:{receipt.tool_name}:{receipt.args_digest}",
             )
         return existing, False
 

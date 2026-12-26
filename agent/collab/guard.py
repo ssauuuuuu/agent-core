@@ -120,6 +120,9 @@ class DelegationContext:
         budget_slice: RunBudget | None = None,
     ) -> DelegationContext:
         """派生下一跳子委托上下文：检查循环与深度，并对权限、风险与预算执行只缩不扩。"""
+        target_agent_id = (target_agent_id or "").strip()
+        if not target_agent_id:
+            raise ValueError("target_agent_id 不能为空")
         if self.block_cycles and target_agent_id in self.call_chain:
             raise DelegationCycleError(target_agent_id, self.call_chain)
         if self.remaining_depth <= 0:
@@ -272,22 +275,37 @@ class SharedBudgetCoordinator:
     def remaining_budget(self) -> RunBudget:
         with self._lock:
             b = self.tracker.budget
+            rem_tokens: int | None = None
+            if b.max_total_tokens is not None:
+                rem_tokens = b.max_total_tokens - self.tracker.tokens_used
+                if rem_tokens <= 0:
+                    raise BudgetExceededError(
+                        dimension="total_tokens",
+                        limit=b.max_total_tokens,
+                        used=self.tracker.tokens_used,
+                    )
+            rem_tools: int | None = None
+            if b.max_tool_calls is not None:
+                rem_tools = b.max_tool_calls - self.tracker.tool_calls_used
+                if rem_tools <= 0:
+                    raise BudgetExceededError(
+                        dimension="tool_calls",
+                        limit=b.max_tool_calls,
+                        used=self.tracker.tool_calls_used,
+                    )
+            rem_llms: int | None = None
+            if b.max_llm_calls is not None:
+                rem_llms = b.max_llm_calls - self.tracker.llm_calls_used
+                if rem_llms <= 0:
+                    raise BudgetExceededError(
+                        dimension="llm_calls",
+                        limit=b.max_llm_calls,
+                        used=self.tracker.llm_calls_used,
+                    )
             return RunBudget(
-                max_total_tokens=(
-                    max(1, b.max_total_tokens - self.tracker.tokens_used)
-                    if b.max_total_tokens is not None
-                    else None
-                ),
-                max_tool_calls=(
-                    max(1, b.max_tool_calls - self.tracker.tool_calls_used)
-                    if b.max_tool_calls is not None
-                    else None
-                ),
-                max_llm_calls=(
-                    max(1, b.max_llm_calls - self.tracker.llm_calls_used)
-                    if b.max_llm_calls is not None
-                    else None
-                ),
+                max_total_tokens=rem_tokens,
+                max_tool_calls=rem_tools,
+                max_llm_calls=rem_llms,
             )
 
     def snapshot(self) -> dict[str, Any]:

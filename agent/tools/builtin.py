@@ -20,36 +20,62 @@ _BIN_OPS:dict[type,Callable[[Any,Any],Any]] = {
 _UNARY_OPS: dict[type, Callable[[Any], Any]] = {
     ast.USub: operator.neg, ast.UAdd: operator.pos
 }
+def _safe_round(value: int | float, ndigits: int | None = None) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("round 仅接受有限数字")
+    if ndigits is None:
+        return round(value)
+    if isinstance(ndigits, bool) or not isinstance(ndigits, int):
+        raise ValueError("round 精度必须是整数")
+    if abs(ndigits) > 100:
+        raise ValueError("round 精度绝对值不能超过 100")
+    return round(value, ndigits)
+
+
 _FUNCS: dict[str, Callable[..., Any]] = {
-    "sqrt": math.sqrt, "abs": abs, "round": round, "min": min, "max": max,
+    "sqrt": math.sqrt, "abs": abs, "round": _safe_round, "min": min, "max": max,
     "log": math.log, "log10": math.log10, "sin": math.sin, "cos": math.cos, "tan": math.tan,
 }
 _CONSTS: dict[str, float] = {"pi": math.pi, "e": math.e}
 MAX_EXPRESSION_LEN, MAX_EXPONENT, MAX_ABS_RESULT = 200, 1000, 10 ** 100
-_SAFE_FILENAME = re.compile(r"^[\w\-.\u4e00-\u9fff]{1,80}$")
+_SAFE_FILENAME = re.compile(r"^[\w\-.\u4e00-\u9fff]{1,80}\Z")
+
+
+def _validate_numeric_result(result: Any) -> int | float:
+    if isinstance(result, bool) or not isinstance(result, (int, float)):
+        raise ValueError("仅支持实数运算结果")
+    if not math.isfinite(result):
+        raise ValueError("结果超出有限实数范围（出现 NaN 或 Infinity）")
+    if abs(result) > MAX_ABS_RESULT:
+        raise ValueError("结果数值过大")
+    return result
+
 
 def _eval_node(node: ast.AST) -> int | float:
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-        return node.value
+        return _validate_numeric_result(node.value)
     if isinstance(node, ast.Name) and node.id in _CONSTS:
         return _CONSTS[node.id]
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return _UNARY_OPS[type(node.op)](_eval_node(node.operand))
+        return _validate_numeric_result(_UNARY_OPS[type(node.op)](_eval_node(node.operand)))
     if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
         left, right = _eval_node(node.left), _eval_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > MAX_EXPONENT:
-            raise ValueError(f"指数超过 {MAX_EXPONENT}，拒绝计算以防止算力耗尽")
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > MAX_EXPONENT:
+                raise ValueError(f"指数超过 {MAX_EXPONENT}，拒绝计算以防止算力耗尽")
+            if left < 0 and not float(right).is_integer():
+                raise ValueError("负数不支持非整数次幂")
+            if abs(left) > 1 and right > 0 and right * math.log10(abs(left)) > 100:
+                raise ValueError("结果数值过大")
         result = _BIN_OPS[type(node.op)](left, right)
-        if isinstance(result, (int, float)) and abs(result) > MAX_ABS_RESULT:
-            raise ValueError("结果数值过大")
-        return result
+        return _validate_numeric_result(result)
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id in _FUNCS
         and not node.keywords
     ):
-        return _FUNCS[node.func.id](*(_eval_node(arg) for arg in node.args))
+        return _validate_numeric_result(_FUNCS[node.func.id](*(_eval_node(arg) for arg in node.args)))
     raise ValueError(f"不支持的语法: {type(node).__name__}")
 
 def safe_eval(expression: str) -> int | float:

@@ -315,10 +315,33 @@ class StdioMCPTransport:
             and self._proc.stdout is not None
         )
 
+    _SAFE_STDIO_ENV_KEYS: frozenset[str] = frozenset(
+        {
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "LANG",
+            "LC_ALL",
+            "PYTHONPATH",
+            "PYTHONUTF8",
+            "PYTHONIOENCODING",
+        }
+    )
+
     async def open(self) -> None:
         if self.is_open:
             return
-        env = os.environ.copy()
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() in self._SAFE_STDIO_ENV_KEYS
+        }
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.update(self.config.env)
         try:

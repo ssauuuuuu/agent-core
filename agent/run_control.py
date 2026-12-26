@@ -206,6 +206,29 @@ class RunController:
                         trace=trace,
                     )
             raise
+        except (asyncio.CancelledError, GeneratorExit) as exc:
+            reason = (
+                "stream_closed"
+                if isinstance(exc, GeneratorExit)
+                else "task_cancelled"
+            )
+            token.request_cancel(reason)
+
+            async def _cleanup_interrupted() -> None:
+                async with self._lock(run_id):
+                    rec = await self.lifecycle.store.load(run_id)
+                    if rec is not None and not rec.is_terminal:
+                        await self.lifecycle.cancel(
+                            run_id,
+                            reason=reason,
+                            trace=trace,
+                        )
+
+            try:
+                await asyncio.shield(_cleanup_interrupted())
+            except Exception:
+                pass
+            raise
         finally:
             self._active_tokens.pop(
                 run_id,

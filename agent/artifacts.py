@@ -193,6 +193,21 @@ def _check_artifact_access(
         )
 
 
+def _check_artifact_not_expired(
+    record: StoredArtifactRecord,
+    *,
+    now: float | None = None,
+) -> None:
+    if record.expires_at is None:
+        return
+    current = time.time() if now is None else float(now)
+    if current >= record.expires_at:
+        raise ArtifactNotFoundError(
+            f"产物 '{record.ref.artifact_id}' 已过期",
+            artifact_id=record.ref.artifact_id,
+        )
+
+
 def _verify_sha256(
     artifact_id: str,
     data: bytes,
@@ -263,6 +278,9 @@ class InMemoryArtifactStore:
             expires_at=expires_at,
         )
         with self._lock:
+            existing = self._records.get(aid)
+            if existing is not None:
+                _check_artifact_access(existing, scope or AccessScope())
             self._records[aid] = rec
             self._blobs[aid] = raw
         return ref
@@ -282,6 +300,7 @@ class InMemoryArtifactStore:
                 artifact_id=aid,
             )
         _check_artifact_access(rec, requester)
+        _check_artifact_not_expired(rec)
         return copy.deepcopy(rec)
 
     def read_bytes(
@@ -300,6 +319,7 @@ class InMemoryArtifactStore:
                 artifact_id=aid,
             )
         _check_artifact_access(rec, requester)
+        _check_artifact_not_expired(rec)
         _verify_sha256(aid, blob, rec.sha256)
         return bytes(blob)
 
@@ -342,7 +362,12 @@ class LocalSandboxArtifactStore:
         self.path_sandbox = path_sandbox
         self._lock = threading.Lock()
 
-    def _safe_paths(self, artifact_id: str) -> tuple[Path, Path]:
+    def _safe_paths(
+        self,
+        artifact_id: str,
+        *,
+        write: bool = False,
+    ) -> tuple[Path, Path]:
         aid = _validate_artifact_id(artifact_id)
         blob_path = (self.base_dir / f"{aid}.bin").resolve()
         meta_path = (self.base_dir / f"{aid}.meta.json").resolve()
@@ -351,8 +376,8 @@ class LocalSandboxArtifactStore:
         ):
             raise ArtifactError("产物路径越界", code="path_escape", artifact_id=aid)
         if self.path_sandbox is not None:
-            self.path_sandbox.resolve_path(blob_path, write=False)
-            self.path_sandbox.resolve_path(meta_path, write=False)
+            self.path_sandbox.resolve_path(blob_path, write=write)
+            self.path_sandbox.resolve_path(meta_path, write=write)
         return blob_path, meta_path
 
     def _atomic_write(self, target: Path, raw: bytes) -> None:
@@ -397,7 +422,7 @@ class LocalSandboxArtifactStore:
                 code="artifact_too_large",
             )
         aid = _validate_artifact_id(artifact_id or f"art_{uuid.uuid4().hex[:16]}")
-        blob_path, meta_path = self._safe_paths(aid)
+        blob_path, meta_path = self._safe_paths(aid, write=True)
         digest = _sha256_bytes(raw)
         ref_meta = copy.deepcopy(metadata or {})
         ref_meta.update(
@@ -428,6 +453,9 @@ class LocalSandboxArtifactStore:
             indent=2,
         ).encode("utf-8")
         with self._lock:
+            if meta_path.exists():
+                existing = self._read_meta_unlocked(aid)
+                _check_artifact_access(existing, scope or AccessScope())
             self._atomic_write(blob_path, raw)
             self._atomic_write(meta_path, meta_bytes)
         return ref
@@ -458,6 +486,7 @@ class LocalSandboxArtifactStore:
         with self._lock:
             rec = self._read_meta_unlocked(aid)
         _check_artifact_access(rec, requester)
+        _check_artifact_not_expired(rec)
         return rec
 
     def read_bytes(
@@ -467,10 +496,11 @@ class LocalSandboxArtifactStore:
         requester: AccessScope | None = None,
     ) -> bytes:
         aid = _validate_artifact_id(artifact_id)
-        blob_path, _ = self._safe_paths(aid)
+        blob_path, _ = self._safe_paths(aid, write=False)
         with self._lock:
             rec = self._read_meta_unlocked(aid)
             _check_artifact_access(rec, requester)
+            _check_artifact_not_expired(rec)
             if not blob_path.exists():
                 raise ArtifactIntegrityError(
                     f"产物正文文件缺失: {aid}",
@@ -487,7 +517,7 @@ class LocalSandboxArtifactStore:
         requester: AccessScope | None = None,
     ) -> bool:
         aid = _validate_artifact_id(artifact_id)
-        blob_path, meta_path = self._safe_paths(aid)
+        blob_path, meta_path = self._safe_paths(aid, write=True)
         with self._lock:
             if not meta_path.exists():
                 return False

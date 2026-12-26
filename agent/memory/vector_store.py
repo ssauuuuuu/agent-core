@@ -362,7 +362,10 @@ def _matches_metadata_filter(
             if not expected(actual):
                 return False
         elif isinstance(expected, (set, frozenset, list, tuple)):
-            if actual not in expected:
+            if isinstance(actual, (list, tuple, set, frozenset)):
+                if not (set(actual) & set(expected)):
+                    return False
+            elif actual not in expected:
                 return False
         elif actual != expected:
             return False
@@ -444,17 +447,26 @@ class HybridKnowledgeStore:
         *,
         reason: str = "",
         now: float | None = None,
+        tenant_id: str | None = None,
     ) -> int:
         ts = time.time() if now is None else float(now)
         target = (source_id or "").strip()
+        target_tenant = (tenant_id or "").strip() if tenant_id is not None else None
         count = 0
         with self._lock:
             for raw in self._items.values():
-                if raw["source"]["source_id"] == target and not raw["revoked"]:
-                    raw["revoked"] = True
-                    raw["revoked_at"] = ts
-                    raw["revoke_reason"] = (reason or "").strip()
-                    count += 1
+                if raw["source"]["source_id"] != target or raw["revoked"]:
+                    continue
+                item_tenant = (raw.get("scope") or {}).get("tenant_id")
+                if target_tenant is not None and item_tenant != target_tenant:
+                    continue
+                if target_tenant is None and item_tenant is not None:
+                    # 未指定 tenant_id 时允许显式按 source_id 撤回仅当无租户限定；若需撤回租户私有文档需显式传入 tenant_id
+                    continue
+                raw["revoked"] = True
+                raw["revoked_at"] = ts
+                raw["revoke_reason"] = (reason or "").strip()
+                count += 1
         return count
 
     def delete(self, item_id: str) -> bool:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import logging
 import time
 from collections.abc import Iterable
@@ -172,6 +173,16 @@ class Agent:
                     "content": extra_notice,
                 }
             ]
+        tenant_id = (
+            access_scope.tenant_id
+            if access_scope is not None and access_scope.tenant_id
+            else "default"
+        )
+        initial_model = getattr(
+            getattr(self.llm, "config", None),
+            "model",
+            None,
+        )
         before_model = await self._emit_hook(
             HookStage.BEFORE_MODEL,
             payload={
@@ -179,6 +190,8 @@ class Agent:
                 "messages": messages,
                 "tools": tools,
                 "sources": [s.to_record() for s in bundle.sources],
+                "model": initial_model,
+                "tenant_id": tenant_id,
             },
             run_id=run_id,
             session_id=state.session_id,
@@ -186,10 +199,25 @@ class Agent:
         )
         messages = before_model.payload["messages"]
         tools = before_model.payload["tools"]
+        override_model = before_model.payload.get("model")
+        stream_kwargs: dict[str, Any] = {}
+        if (
+            isinstance(override_model, str)
+            and override_model.strip()
+            and override_model.strip() != initial_model
+        ):
+            sig = inspect.signature(self.llm.stream_chat)
+            if "model" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                stream_kwargs["model"] = override_model.strip()
         completed: Message | None = None
+        completed_usage: dict[str, Any] = {}
         async for ev in self.llm.stream_chat(
             messages,
             tools,
+            **stream_kwargs,
         ):
             if token is not None:
                 token.check()
@@ -205,10 +233,14 @@ class Agent:
                 )
             elif ev.type == "message_complete":
                 completed = ev.message
-                if (tr := current_trace()) is not None and ev.usage:
-                    tr.add_usage(ev.usage)
-                if tracker is not None and ev.usage:
-                    tracker.add_usage(ev.usage)
+                if ev.usage:
+                    completed_usage = dict(ev.usage)
+                elif completed is not None and isinstance(completed.metadata.get("usage"), dict):
+                    completed_usage = dict(completed.metadata["usage"])
+                if (tr := current_trace()) is not None and completed_usage:
+                    tr.add_usage(completed_usage)
+                if tracker is not None and completed_usage:
+                    tracker.add_usage(completed_usage)
         if completed is None:
             raise LLMError("模型未返回完整消息")
         await self._emit_hook(
@@ -218,6 +250,9 @@ class Agent:
                 "message": completed,
                 "content": completed.content,
                 "tool_calls": [tc.name for tc in completed.tool_calls],
+                "usage": dict(completed_usage),
+                "tenant_id": tenant_id,
+                "model": stream_kwargs.get("model") or initial_model,
             },
             run_id=run_id,
             session_id=state.session_id,
@@ -470,24 +505,42 @@ class Agent:
             )
             return
 
-        async for event in self._guarded_run(
+        input_box = [text]
+        effective_tenant = (
+            tool_ctx.tenant_id
+            if tool_ctx is not None and tool_ctx.tenant_id
+            else "default"
+        )
+
+        def _apply_before_task(payload: dict[str, Any]) -> None:
+            updated = payload.get("input")
+            if isinstance(updated, str) and updated:
+                input_box[0] = updated
+
+        guarded = self._guarded_run(
             name="agent.chat",
             session_id=session_id,
             user_id=user_id,
             trace_input=text,
             create_run=True,
             deadline_at=deadline_at,
+            tenant_id=effective_tenant,
+            on_before_task=_apply_before_task,
             body_fn=lambda rid, tok: self._chat_body(
                 session_id,
                 user_id,
-                text,
+                input_box[0],
                 run_id=rid,
                 token=tok,
                 tool_ctx=tool_ctx,
                 budget=budget,
             ),
-        ):
-            yield event
+        )
+        try:
+            async for event in guarded:
+                yield event
+        finally:
+            await guarded.aclose()
 
     async def chat(
         self,
@@ -722,6 +775,8 @@ class Agent:
         run_id: str | None = None,
         deadline_at: float | None = None,
         resume_input: ResumeInput | None = None,
+        tenant_id: str = "default",
+        on_before_task: Any = None,
     ) -> AsyncIterator[AgentEvent]:
         """统一处理：会话与运行互斥、Trace 双向关联、生命周期落盘与异常兜底。"""
         if run_id is not None and self.run_controller.is_active(run_id):
@@ -771,17 +826,20 @@ class Agent:
                     "config_hash": self.config_hash,
                 },
             )
-            await self._emit_hook(
+            before_task = await self._emit_hook(
                 HookStage.BEFORE_TASK,
                 payload={
                     "name": name,
                     "input": trace_input,
                     "is_resume": resume_input is not None,
+                    "tenant_id": tenant_id,
                 },
                 run_id=rid,
                 session_id=session_id,
                 user_id=user_id,
             )
+            if callable(on_before_task):
+                on_before_task(before_task.payload)
             async for event in body_fn(
                 rid,
                 tok,
@@ -909,11 +967,15 @@ class Agent:
                     rec.run_id,
                     trace=trace,
                 ) as tok:
-                    async for ev in _consume(
+                    inner = _consume(
                         rec.run_id,
                         tok,
-                    ):
-                        yield ev
+                    )
+                    try:
+                        async for ev in inner:
+                            yield ev
+                    finally:
+                        await inner.aclose()
             else:
                 async for ev in _consume(
                     None,
@@ -1635,9 +1697,6 @@ async def collect(events: AsyncIterator[AgentEvent]) -> dict[str, Any]:
         "tool_results": [],
         "pending_tools": [],
         "error": None,
-        "trace_id": None,
-        "steps": 0,
-        "usage": {},
         "trace_id": None,
         "run_id": None,
         "wait_id": None,

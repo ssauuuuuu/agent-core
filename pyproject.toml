@@ -16,6 +16,7 @@ dependencies = [
     "pydantic>=2.7",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -38,6 +39,9 @@ otel = [
 
 [tool.setuptools.packages.find]
 include = ["agent*", "app*", "eval*"]
+
+[tool.setuptools.package-data]
+app = ["static/*.html"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

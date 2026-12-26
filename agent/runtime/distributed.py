@@ -237,7 +237,8 @@ class SqliteDistributedRunLock:
                     expires_at=exp,
                 )
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
@@ -274,7 +275,8 @@ class SqliteDistributedRunLock:
                     expires_at=exp,
                 )
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
@@ -291,7 +293,8 @@ class SqliteDistributedRunLock:
                 conn.execute("COMMIT")
                 return cur.rowcount > 0
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
@@ -338,43 +341,62 @@ class RedisDistributedRunLock:
     def _token_key(self, run_id: str) -> str:
         return f"{self._prefix}token:{run_id}"
 
+    _LUA_ACQUIRE = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return nil
+end
+local token = redis.call('INCR', KEYS[2])
+redis.call('SET', KEYS[1], ARGV[1] .. ':' .. tostring(token), 'PX', tonumber(ARGV[2]))
+return token
+"""
+    _LUA_RENEW = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+"""
+    _LUA_RELEASE = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+return redis.call('DEL', KEYS[1])
+"""
+
     async def acquire(self, run_id: str, owner_id: str, *, ttl_seconds: float = 30.0) -> RunLease | None:
         now = time.time()
-        val_probe = f"{owner_id}:pending"
-        acquired = await asyncio.to_thread(
-            self._client.set,
+        ttl_ms = max(1, int(ttl_seconds * 1000))
+        token = await asyncio.to_thread(
+            self._client.eval,
+            self._LUA_ACQUIRE,
+            2,
             self._lock_key(run_id),
-            val_probe,
-            nx=True,
-            px=int(ttl_seconds * 1000),
+            self._token_key(run_id),
+            owner_id,
+            ttl_ms,
         )
-        if not acquired:
+        if token is None:
             return None
-        token = int(await asyncio.to_thread(self._client.incr, self._token_key(run_id)))
-        await asyncio.to_thread(
-            self._client.set,
-            self._lock_key(run_id),
-            f"{owner_id}:{token}",
-            px=int(ttl_seconds * 1000),
-        )
         return RunLease(
             run_id=run_id,
             owner_id=owner_id,
-            fencing_token=token,
+            fencing_token=int(token),
             acquired_at=now,
             expires_at=now + ttl_seconds,
         )
 
     async def renew(self, lease: RunLease, *, ttl_seconds: float = 30.0) -> RunLease:
         expected = f"{lease.owner_id}:{lease.fencing_token}"
-        current = await asyncio.to_thread(self._client.get, self._lock_key(lease.run_id))
-        if current != expected:
-            raise LeaseExpiredError(f"Redis 租约已失效: {lease.run_id}")
-        await asyncio.to_thread(
-            self._client.pexpire,
+        ttl_ms = max(1, int(ttl_seconds * 1000))
+        ok = await asyncio.to_thread(
+            self._client.eval,
+            self._LUA_RENEW,
+            1,
             self._lock_key(lease.run_id),
-            int(ttl_seconds * 1000),
+            expected,
+            ttl_ms,
         )
+        if not ok:
+            raise LeaseExpiredError(f"Redis 租约已失效: {lease.run_id}")
         return RunLease(
             run_id=lease.run_id,
             owner_id=lease.owner_id,
@@ -385,11 +407,14 @@ class RedisDistributedRunLock:
 
     async def release(self, lease: RunLease) -> bool:
         expected = f"{lease.owner_id}:{lease.fencing_token}"
-        current = await asyncio.to_thread(self._client.get, self._lock_key(lease.run_id))
-        if current != expected:
-            return False
-        await asyncio.to_thread(self._client.delete, self._lock_key(lease.run_id))
-        return True
+        deleted = await asyncio.to_thread(
+            self._client.eval,
+            self._LUA_RELEASE,
+            1,
+            self._lock_key(lease.run_id),
+            expected,
+        )
+        return bool(deleted)
 
     async def current_fencing_token(self, run_id: str) -> int:
         raw = await asyncio.to_thread(self._client.get, self._token_key(run_id))

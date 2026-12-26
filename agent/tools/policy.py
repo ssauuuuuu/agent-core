@@ -33,13 +33,26 @@ class ToolPolicy(Protocol):
 
 
 class AllowAllToolPolicy:
-    """默认放行策略：保持 V1.0 既有调用与测试零改动兼容。"""
+    """默认策略：对未声明角色的普通工具放行（兼容 V1.0），对显式声明 required_roles/permissions 的工具严格校验。"""
 
     def authorize(
         self,
         spec: ToolSpec,
         ctx: ToolContext,
     ) -> AuthorizationDecision:
+        if spec.required_roles and not (set(spec.required_roles) & set(ctx.roles)):
+            return AuthorizationDecision(
+                allowed=False,
+                code="missing_role",
+                reason=f"执行 '{spec.name}' 需要以下任一角色: {sorted(spec.required_roles)}",
+            )
+        missing_perms = sorted(set(spec.required_permissions) - set(ctx.permissions))
+        if missing_perms:
+            return AuthorizationDecision(
+                allowed=False,
+                code="missing_permission",
+                reason=f"执行 '{spec.name}' 缺少必要权限: {missing_perms}",
+            )
         return AuthorizationDecision(allowed=True)
 
 @dataclass
@@ -81,17 +94,20 @@ class RuleBasedToolPolicy:
                     ),
                 )
 
-        required_roles = set(spec.required_roles) | set(
-            self.required_roles_by_tool.get(
-                spec.name,
-                (),
-            )
-        )
-        if required_roles and not (required_roles & set(ctx.roles)):
+        ctx_roles = set(ctx.roles)
+        spec_roles = set(spec.required_roles)
+        if spec_roles and not (spec_roles & ctx_roles):
             return AuthorizationDecision(
                 allowed=False,
                 code="missing_role",
-                reason=f"执行 '{spec.name}' 需要以下任一角色: {sorted(required_roles)}",
+                reason=f"执行 '{spec.name}' 需要工具声明角色: {sorted(spec_roles)}",
+            )
+        policy_roles = set(self.required_roles_by_tool.get(spec.name, ()))
+        if policy_roles and not (policy_roles & ctx_roles):
+            return AuthorizationDecision(
+                allowed=False,
+                code="missing_role",
+                reason=f"执行 '{spec.name}' 需要策略限定角色: {sorted(policy_roles)}",
             )
 
         required_permissions = set(spec.required_permissions) | set(

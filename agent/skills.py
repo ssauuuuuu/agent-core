@@ -334,7 +334,7 @@ class ProgressiveSkillManager:
 
 
 class SkillToolPolicy:
-    """实现 V2.0 ToolPolicy 协议：未激活技能归属的工具同时在可见列表与执行入口双门禁拦截。"""
+    """实现 V2.0 ToolPolicy 协议：未激活技能归属的工具在可见列表与执行入口双门禁拦截，并复核调用方角色/权限。"""
 
     def __init__(self, manager: ProgressiveSkillManager) -> None:
         self.manager = manager
@@ -347,12 +347,30 @@ class SkillToolPolicy:
         managed = self.manager.catalog.all_managed_tool_names()
         if spec.name not in managed:
             return AuthorizationDecision(allowed=True)
-        if spec.name in self.manager.allowed_tool_names():
+        if spec.name in self.manager.base_tools or spec.name == self.manager.activate_tool_name:
             return AuthorizationDecision(allowed=True)
+        matching_packs = [
+            pack
+            for pack in self.manager.activated_skills
+            if spec.name in pack.tool_names
+        ]
+        if not matching_packs:
+            return AuthorizationDecision(
+                allowed=False,
+                code="skill_not_activated",
+                reason=f"工具 '{spec.name}' 所属技能包尚未激活，请先通过 {self.manager.activate_tool_name} 激活对应技能",
+            )
+        caller_roles = set(ctx.roles)
+        caller_perms = set(ctx.permissions)
+        for pack in matching_packs:
+            role_ok = (not pack.required_roles) or bool(pack.required_roles & caller_roles)
+            perm_ok = (not pack.required_permissions) or pack.required_permissions.issubset(caller_perms)
+            if role_ok and perm_ok:
+                return AuthorizationDecision(allowed=True)
         return AuthorizationDecision(
             allowed=False,
-            code="skill_not_activated",
-            reason=f"工具 '{spec.name}' 所属技能包尚未激活，请先通过 {self.manager.activate_tool_name} 激活对应技能",
+            code="skill_permission_denied",
+            reason=f"当前调用方缺少执行已激活技能工具 '{spec.name}' 所需的角色或权限",
         )
 
 

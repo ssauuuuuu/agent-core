@@ -119,9 +119,14 @@ class AsyncLLM:
         )
         return decision.payload, decision.redacted_fields
 
-    def _models(self) -> list[str]:
-        models = [self.config.model]
-        if self.config.fallback_model and self.config.fallback_model != self.config.model:
+    def _models(self, override_model: str | None = None) -> list[str]:
+        primary = (
+            override_model.strip()
+            if isinstance(override_model, str) and override_model.strip()
+            else self.config.model
+        )
+        models = [primary]
+        if self.config.fallback_model and self.config.fallback_model != primary:
             models.append(self.config.fallback_model)
         return models
 
@@ -187,34 +192,36 @@ class AsyncLLM:
         messages: list[dict[str, Any]],
         *,
         temperature: float | None = None,
+        model: str | None = None,
     ) -> str:
         """用于摘要、评测裁判等内部任务的非流式调用。"""
         last_error: BaseException | None = None
         temp = self.config.temperature if temperature is None else temperature
-        for idx, model in enumerate(self._models()):
+        attempts = max(1, int(self.config.max_retries))
+        for idx, active_model in enumerate(self._models(override_model=model)):
             self._check_call_capabilities(
-                model,
+                active_model,
                 require_streaming=False,
                 require_tools=False,
                 role="fallback" if idx > 0 else "primary",
             )
             safe_messages, redacted = self._prepare_messages(
                 messages,
-                model=model,
+                model=active_model,
                 is_fallback=(idx > 0),
             )
-            for attempt in range(1, self.config.max_retries + 1):
+            for attempt in range(1, attempts + 1):
                 with span(
                     kind="llm",
                     name="chat.completions.sync",
-                    model=model,
+                    model=active_model,
                     attempt=attempt,
                 ) as sp:
                     if redacted:
                         sp.update(egress_redacted=redacted)
                     try:
                         resp = await self.client.chat.completions.create(
-                            model=model,
+                            model=active_model,
                             messages=safe_messages,
                             temperature=temp,
                         )
@@ -222,11 +229,13 @@ class AsyncLLM:
                         sp.update(usage=usage)
                         if (trace := current_trace()) is not None:
                             trace.add_usage(usage)
+                        if not getattr(resp, "choices", None):
+                            return ""
                         return resp.choices[0].message.content or ""
                     except RETRYABLE_ERRORS as exc:
                         last_error = exc
                         sp.set_error(f"{type(exc).__name__}: {exc}")
-                if attempt < self.config.max_retries:
+                if attempt < attempts:
                     await self._backoff(attempt)
         raise LLMError(f"LLM 请求失败（已重试并降级）: {last_error}")
 
@@ -270,34 +279,37 @@ class AsyncLLM:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
     ) -> AsyncIterator[LLMEvent]:
         last_error: BaseException | None = None
-        for idx, model in enumerate(self._models()):
+        attempts = max(1, int(self.config.max_retries))
+        for idx, active_model in enumerate(self._models(override_model=model)):
             self._check_call_capabilities(
-                model,
+                active_model,
                 require_streaming=True,
                 require_tools=bool(tools),
                 role="fallback" if idx > 0 else "primary",
             )
             safe_messages, redacted = self._prepare_messages(
                 messages,
-                model=model,
+                model=active_model,
                 is_fallback=(idx > 0),
             )
-            for attempt in range(1, self.config.max_retries + 1):
+            for attempt in range(1, attempts + 1):
                 emitted = False
                 with span(
                     kind="llm",
                     name="chat.completions",
                     input={"messages": len(safe_messages)},
-                    model=model,
+                    model=active_model,
                     attempt=attempt,
                 ) as sp:
                     if redacted:
                         sp.update(egress_redacted=redacted)
                     try:
                         async for event in self._stream_once(
-                            model=model,
+                            model=active_model,
                             messages=safe_messages,
                             tools=tools,
                             sp=sp,
@@ -312,13 +324,13 @@ class AsyncLLM:
                             raise LLMError(f"流式输出中断: {exc}") from exc
                         logger.warning(
                             "模型 %s 第 %d 次请求失败: %s",
-                            model,
+                            active_model,
                             attempt,
                             exc,
                         )
-                if attempt < self.config.max_retries:
+                if attempt < attempts:
                     await self._backoff(attempt)
-            logger.error("模型 %s 重试耗尽，尝试降级", model)
+            logger.error("模型 %s 重试耗尽，尝试降级", active_model)
         raise LLMError(f"LLM 请求失败（已重试并降级）: {last_error}")
 
 class _StreamAggregator:
@@ -439,12 +451,28 @@ class PolicyEnforcingLLM:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
     ) -> AsyncIterator[LLMEvent]:
         safe_messages = self._sanitize(messages)
-        async for event in self.inner.stream_chat(
-            safe_messages,
-            tools,
-        ):
+        if model is not None:
+            import inspect
+
+            sig = inspect.signature(self.inner.stream_chat)
+            accepts_model = "model" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            stream = (
+                self.inner.stream_chat(safe_messages, tools, model=model)
+                if accepts_model
+                else self.inner.stream_chat(safe_messages, tools)
+            )
+        else:
+            stream = self.inner.stream_chat(
+                safe_messages,
+                tools,
+            )
+        async for event in stream:
             yield event
 
     async def complete(
@@ -452,8 +480,22 @@ class PolicyEnforcingLLM:
         messages: list[dict[str, Any]],
         *,
         temperature: float | None = None,
+        model: str | None = None,
     ) -> str:
         safe_messages = self._sanitize(messages)
+        if model is not None:
+            import inspect
+
+            sig = inspect.signature(self.inner.complete)
+            accepts_model = "model" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_model:
+                return await self.inner.complete(
+                    safe_messages,
+                    temperature=temperature,
+                    model=model,
+                )
         return await self.inner.complete(
             safe_messages,
             temperature=temperature,

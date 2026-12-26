@@ -135,7 +135,10 @@ def next_cron_timestamp(
     except ImportError:
         pass
 
-    # 纯 Python 零依赖防漂移匹配：从下一整分钟起逐级跳跃搜索（最多覆盖 4 年含闰年）
+    # 纯 Python 零依赖防漂移匹配：遵循标准 Vixie Cron 语义（dom 与 dow 同时受限时取 OR）
+    raw_fields = expr.strip().split()
+    dom_restricted = raw_fields[2] != "*"
+    dow_restricted = raw_fields[4] != "*"
     base_sec = int(math.floor(after_ts))
     candidate = dt.datetime.fromtimestamp(
         (base_sec // 60 + 1) * 60,
@@ -151,7 +154,11 @@ def next_cron_timestamp(
             continue
         # Python weekday(): Mon=0..Sun=6 → Cron dow: Sun=0, Mon=1..Sat=6
         cron_dow = (candidate.weekday() + 1) % 7
-        if candidate.day not in doms or cron_dow not in dows:
+        if dom_restricted and dow_restricted:
+            day_match = (candidate.day in doms) or (cron_dow in dows)
+        else:
+            day_match = (candidate.day in doms) and (cron_dow in dows)
+        if not day_match:
             candidate = (candidate + dt.timedelta(days=1)).replace(hour=0, minute=0)
             continue
         if candidate.hour not in hours:
